@@ -18,6 +18,7 @@ pub mod context;
 pub mod graph_buf;
 pub mod novelignore;
 pub mod passes;
+pub mod worker_pool;
 
 use context::Context;
 use std::sync::atomic::Ordering;

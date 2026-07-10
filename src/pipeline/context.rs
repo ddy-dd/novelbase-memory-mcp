@@ -33,6 +33,18 @@ pub struct Context<'a> {
     pub cancelled: &'a AtomicBool,
     /// 来源标记（"original" 原著、"continuation" 续写）
     pub source: &'a str,
+    /// 是否增量模式（true = 仅重新索引有变化的文件）
+    ///
+    /// 增量模式下 DiscoverPass 会完全跳过没变的文件，
+    /// ParseChapterPass 只处理有变化的文件。
+    pub is_incremental: bool,
+    /// 有变化的文件的 qualified_name 列表
+    ///
+    /// 由 DiscoverPass 在增量模式下填入，
+    /// 调用方在 dump_to_store 前用这个列表清理旧边。
+    pub changed_file_qns: Vec<String>,
+    /// 本次扫描的文件总数（用于记录 traces）
+    pub files_scanned: usize,
 }
 
 impl<'a> Context<'a> {
@@ -52,6 +64,9 @@ impl<'a> Context<'a> {
             graph,
             cancelled,
             source,
+            is_incremental: false,
+            changed_file_qns: Vec::new(),
+            files_scanned: 0,
         }
     }
 }

@@ -52,3 +52,17 @@ CREATE INDEX IF NOT EXISTS idx_nodes_qualified_name ON nodes(project, qualified_
 CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_id, type);
 CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id, type);
 CREATE INDEX IF NOT EXISTS idx_edges_type ON edges(project, type);
+
+-- 索引历史记录表
+CREATE TABLE IF NOT EXISTS traces (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL,
+    started_at TEXT NOT NULL DEFAULT (datetime('now')),
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    files_scanned INTEGER NOT NULL DEFAULT 0,
+    files_changed INTEGER NOT NULL DEFAULT 0,
+    nodes_total INTEGER NOT NULL DEFAULT 0,
+    edges_total INTEGER NOT NULL DEFAULT 0,
+    mode TEXT NOT NULL DEFAULT 'full'
+);
+CREATE INDEX IF NOT EXISTS idx_traces_project ON traces(project, started_at);

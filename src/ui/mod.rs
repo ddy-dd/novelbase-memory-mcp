@@ -7,7 +7,7 @@
 //! - 节点按连接数分大小，按类型分颜色
 //! - 边按类型分颜色 + 箭头
 
-use axum::{extract::Query, response::Html, routing::get, Json, Router};
+use axum::{extract::Query, response::Html, routing::{get, post}, Json, Router};
 use serde::Serialize;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -37,6 +37,44 @@ struct QueryResult {
     nodes: Vec<GraphNode>,
     links: Vec<GraphLink>,
     summary: String,
+}
+
+// 图查询请求体（POST /api/graph-query）
+#[derive(serde::Deserialize)]
+struct GraphQueryRequest {
+    project: Option<String>,
+    /// 查询模式: "find" 搜节点 | "connections" 关联 | "shared" 同场 | "appears_in" 出场
+    mode: String,
+    /// 搜索的节点标签（find 模式用）
+    labels: Option<Vec<String>>,
+    /// 搜索关键词（find 模式用）
+    name: Option<String>,
+    /// 目标节点名（connections/shared/appears_in 模式用）
+    node_name: Option<String>,
+    /// 最大返回数
+    limit: Option<usize>,
+}
+
+// 图查询响应
+#[derive(Serialize)]
+struct GraphQueryResponse {
+    nodes: Vec<GraphNode>,
+    edges: Vec<GraphLink>,
+    summary: String,
+    mode: String,
+}
+
+/// 节点标签 → 前端分组（对应前端的 COLORS 映射）
+fn label_to_group(label: &str) -> String {
+    match label {
+        "Character" => "character".to_string(),
+        "Location" => "location".to_string(),
+        "File" | "Chapter" => "file".to_string(),
+        "Scene" | "Timeline" | "PlotLine" => "scene".to_string(),
+        "Item" => "item".to_string(),
+        "Note" => "note".to_string(),
+        _ => "other".to_string(),
+    }
 }
 
 // 时间线参数
@@ -111,8 +149,17 @@ impl UIServer {
             .route("/api/stats", get({
                 let p = db_path.clone(); move |q| stats_handler(q, p.clone())
             }))
+            .route("/api/traces", get({
+                let p = db_path.clone(); move |q| traces_handler(q, p.clone())
+            }))
             .route("/api/query", get({
                 let p = db_path.clone(); move |q| query_handler(q, p.clone())
+            }))
+            .route("/api/graph-query", post({
+                let p = db_path.clone();
+                move |params: Json<GraphQueryRequest>| async move {
+                    graph_query_handler(params.0, p.clone()).await
+                }
             }))
             .route("/api/timeline", get({
                 let p = db_path.clone(); move |q| timeline_handler(q, p.clone())
@@ -397,6 +444,356 @@ async fn timeline_handler(Query(params): Query<TimelineParam>, db_path: Arc<Stri
     Json(events)
 }
 
+// 最新索引记录响应
+#[derive(Serialize)]
+struct TracesResponse {
+    latest: Option<TraceInfo>,
+    recent: Vec<TraceInfo>,
+}
+
+#[derive(Serialize)]
+struct TraceInfo {
+    id: i64,
+    started_at: String,
+    duration_ms: i64,
+    files_scanned: i64,
+    files_changed: i64,
+    nodes_total: i64,
+    edges_total: i64,
+    mode: String,
+}
+
+/// Traces API：获取索引历史记录
+async fn traces_handler(Query(params): Query<ProjectParam>, db_path: Arc<String>) -> Json<TracesResponse> {
+    let project = params.project.as_deref().unwrap_or("default");
+    let store = match Store::open(db_path.as_str()) {
+        Ok(s) => s, Err(_) => return Json(TracesResponse { latest: None, recent: vec![] }),
+    };
+
+    let latest = store.get_latest_trace(project).ok().flatten().map(|t| TraceInfo {
+        id: t.id.unwrap_or(0), started_at: t.started_at, duration_ms: t.duration_ms,
+        files_scanned: t.files_scanned, files_changed: t.files_changed,
+        nodes_total: t.nodes_total, edges_total: t.edges_total, mode: t.mode,
+    });
+
+    let recent = store.get_recent_traces(project, 10).unwrap_or_default().into_iter().map(|t| TraceInfo {
+        id: t.id.unwrap_or(0), started_at: t.started_at, duration_ms: t.duration_ms,
+        files_scanned: t.files_scanned, files_changed: t.files_changed,
+        nodes_total: t.nodes_total, edges_total: t.edges_total, mode: t.mode,
+    }).collect();
+
+    Json(TracesResponse { latest, recent })
+}
+
+/// 图查询 API（POST，支持 4 种模式）
+///
+/// mode  | 作用
+/// ------|------
+/// find | 按标签+名字搜索节点
+/// connections | 输入节点名，查出它连接的所有节点和边
+/// shared | 输入章节名，查出该章所有角色
+/// appears_in | 输入角色名，查出它出现的所有章节
+async fn graph_query_handler(params: GraphQueryRequest, db_path: Arc<String>) -> Json<GraphQueryResponse> {
+    let project = params.project.as_deref().unwrap_or("default");
+    let store = match Store::open(db_path.as_str()) {
+        Ok(s) => s, Err(_) => return Json(GraphQueryResponse {
+            nodes: vec![], edges: vec![], summary: "数据库打开失败".to_string(), mode: params.mode.clone(),
+        }),
+    };
+
+    let limit = params.limit.unwrap_or(50).min(100);
+    let mut nodes: Vec<GraphNode> = Vec::new();
+    let mut edges: Vec<GraphLink> = Vec::new();
+    let mut summary = String::new();
+
+    match params.mode.as_str() {
+        // ════════════ Mode 1: 按标签+名字搜节点 ════════════
+        "find" => {
+            let default_labels = vec!["Character".to_string()];
+            let labels = params.labels.as_deref().unwrap_or(&default_labels);
+            let name_query = params.name.as_deref().unwrap_or("");
+            let pattern = format!("%{}%", name_query);
+            let label_count = labels.len();
+
+            // 动态 SQL：label IN (?2, ?3, ...)，name LIKE ?N，LIMIT ?M
+            let label_holders: Vec<String> = (0..label_count).map(|i| format!("?{}", i + 2)).collect();
+            let name_idx = 2 + label_count;
+            let limit_idx = name_idx + 1;
+            let sql = format!(
+                "SELECT id, name, label FROM nodes \
+                 WHERE project = ?1 AND label IN ({}) AND name LIKE ?{} \
+                 ORDER BY name LIMIT ?{}",
+                label_holders.join(","), name_idx, limit_idx,
+            );
+
+            let mut p: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(project.to_string())];
+            for l in labels { p.push(Box::new(l.clone())); }
+            p.push(Box::new(pattern));
+            p.push(Box::new(limit as i64));
+            let refs: Vec<&dyn rusqlite::types::ToSql> = p.iter().map(|x| x.as_ref()).collect();
+
+            if let Ok(mut stmt) = store.conn.prepare(&sql) {
+                if let Ok(rows) = stmt.query_map(refs.as_slice(), |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                }) {
+                    for row in rows.flatten() {
+                        nodes.push(GraphNode {
+                            id: row.0, name: row.1, label: row.2.clone(),
+                            group: label_to_group(&row.2),
+                            props: serde_json::Value::Object(Default::default()),
+                            status: String::new(),
+                        });
+                    }
+                }
+            }
+
+            if nodes.is_empty() {
+                summary = if name_query.is_empty() {
+                    format!("没有 {} 类型节点", labels.join("/"))
+                } else {
+                    format!("未找到「{}」匹配的{}节点", name_query, labels.join("/"))
+                };
+            } else {
+                summary = format!("找到 {} 个节点", nodes.len());
+            }
+        }
+
+        // ════════════ Mode 2: 查关联 ════════════
+        "connections" => {
+            let node_name = params.node_name.as_deref().unwrap_or("");
+            if node_name.is_empty() {
+                summary = "请输入角色名".to_string();
+            } else {
+                let pattern = format!("%{}%", node_name);
+                // 找到匹配的节点
+                if let Ok(mut stmt) = store.conn.prepare(
+                    "SELECT id, name, label FROM nodes \
+                     WHERE project = ?1 AND name LIKE ?2 ORDER BY name LIMIT 10"
+                ) {
+                    if let Ok(rows) = stmt.query_map(rusqlite::params![project, pattern], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                    }) {
+                        for row in rows.flatten() {
+                            let (id, name, label) = row;
+                            nodes.push(GraphNode {
+                                id, name: name.clone(), label: label.clone(),
+                                group: label_to_group(&label),
+                                props: serde_json::Value::Object(Default::default()),
+                                status: String::new(),
+                            });
+                        }
+
+                        if nodes.is_empty() {
+                            summary = format!("未找到节点: {}", node_name);
+                        } else {
+                            // 找到所有匹配节点的关联边
+                            let ids: Vec<i64> = nodes.iter().map(|n| n.id).collect();
+                            let placeholders: Vec<String> = ids.iter().enumerate()
+                                .map(|(i, _)| format!("?{}", i + 2)).collect();
+                            let sql = format!(
+                                "SELECT e.source_id, e.target_id, e.type FROM edges e \
+                                 WHERE e.project = ?1 AND (e.source_id IN ({}) OR e.target_id IN ({})) \
+                                 LIMIT ?{}",
+                                placeholders.join(","), placeholders.join(","), ids.len() + 2,
+                            );
+                            let mut p: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(project.to_string())];
+                            let mut id_map: std::collections::HashSet<i64> = std::collections::HashSet::new();
+                            for id in &ids { p.push(Box::new(*id)); }
+                            p.push(Box::new(limit as i64));
+                            let refs: Vec<&dyn rusqlite::types::ToSql> = p.iter().map(|x| x.as_ref()).collect();
+
+                            if let Ok(mut stmt) = store.conn.prepare(&sql) {
+                                if let Ok(rows) = stmt.query_map(refs.as_slice(), |r| {
+                                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+                                }) {
+                                    for row in rows.flatten() {
+                                        let (src, tgt, etype) = row;
+                                        edges.push(GraphLink { source: src, target: tgt, edge_type: etype });
+                                        id_map.insert(src);
+                                        id_map.insert(tgt);
+                                    }
+                                }
+                            }
+
+                            // 补充关联节点的信息
+                            for eid in &id_map {
+                                if !ids.contains(eid) {
+                                    if let Ok(Some(n)) = store.find_node_by_id(*eid) {
+                                        nodes.push(GraphNode {
+                                            id: n.id, name: n.name, label: n.label.as_str().to_string(),
+                                            group: label_to_group(n.label.as_str()),
+                                            props: serde_json::Value::Object(Default::default()),
+                                            status: String::new(),
+                                        });
+                                    }
+                                }
+                            }
+
+                            summary = format!("「{}」关联了 {} 个节点（{} 条边）",
+                                node_name, id_map.len() - ids.len(), edges.len());
+                        }
+                    }
+                }
+            }
+        }
+
+        // ════════════ Mode 3: 同场角色 ════════════
+        "shared" => {
+            let chapter_name = params.node_name.as_deref().unwrap_or("");
+            if chapter_name.is_empty() {
+                summary = "请输入章节名".to_string();
+            } else {
+                let pattern = format!("%{}%", chapter_name);
+                // 找匹配的章节/场景节点
+                if let Ok(mut stmt) = store.conn.prepare(
+                    "SELECT id, name FROM nodes \
+                     WHERE project = ?1 AND name LIKE ?2 AND label IN ('Chapter','Scene','Timeline') \
+                     LIMIT 5"
+                ) {
+                    if let Ok(rows) = stmt.query_map(rusqlite::params![project, pattern], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                    }) {
+                        let chapter_ids: Vec<(i64, String)> = rows.flatten().collect();
+                        if chapter_ids.is_empty() {
+                            summary = format!("未找到章节: {}", chapter_name);
+                        } else {
+                            // 添加章节节点
+                            for (id, name) in &chapter_ids {
+                                nodes.push(GraphNode {
+                                    id: *id, name: name.clone(), label: "Chapter".to_string(),
+                                    group: "file".to_string(),
+                                    props: serde_json::Value::Object(Default::default()),
+                                    status: String::new(),
+                                });
+                            }
+
+                            // 查这些章节里出现的角色
+                            let chap_ids: Vec<i64> = chapter_ids.iter().map(|(id, _)| *id).collect();
+                            let placeholders: Vec<String> = chap_ids.iter().enumerate()
+                                .map(|(i, _)| format!("?{}", i + 2)).collect();
+                            let sql = format!(
+                                "SELECT DISTINCT e.source_id, n.name, n.label \
+                                 FROM edges e JOIN nodes n ON e.source_id = n.id \
+                                 WHERE e.target_id IN ({}) AND e.type = 'APPEARS_IN' \
+                                   AND n.project = ?1 \
+                                 LIMIT ?{}",
+                                placeholders.join(","), chap_ids.len() + 2,
+                            );
+
+                            let mut p: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(project.to_string())];
+                            for id in &chap_ids { p.push(Box::new(*id)); }
+                            p.push(Box::new(limit as i64));
+                            let refs: Vec<&dyn rusqlite::types::ToSql> = p.iter().map(|x| x.as_ref()).collect();
+                            let mut char_ids: Vec<i64> = Vec::new();
+
+                            if let Ok(mut stmt) = store.conn.prepare(&sql) {
+                                if let Ok(rows) = stmt.query_map(refs.as_slice(), |r| {
+                                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                                }) {
+                                    for row in rows.flatten() {
+                                        let (cid, cname, clabel) = row;
+                                        if !char_ids.contains(&cid) { char_ids.push(cid); }
+                                        nodes.push(GraphNode {
+                                            id: cid, name: cname, label: clabel,
+                                            group: "character".to_string(),
+                                            props: serde_json::Value::Object(Default::default()),
+                                            status: String::new(),
+                                        });
+                                        for chap_id in &chap_ids {
+                                            edges.push(GraphLink { source: cid, target: *chap_id, edge_type: "APPEARS_IN".to_string() });
+                                        }
+                                    }
+                                }
+                            }
+
+                            let chapter_label = chapter_ids.iter().map(|(_, n)| n.as_str()).collect::<Vec<&str>>().join("、");
+                            summary = format!("「{}」共 {} 个角色登场", chapter_label, char_ids.len());
+                        }
+                    }
+                }
+            }
+        }
+
+        // ════════════ Mode 4: 角色出场章节 ════════════
+        "appears_in" => {
+            let char_name = params.node_name.as_deref().unwrap_or("");
+            if char_name.is_empty() {
+                summary = "请输入角色名".to_string();
+            } else {
+                let pattern = format!("%{}%", char_name);
+                if let Ok(mut stmt) = store.conn.prepare(
+                    "SELECT id, name FROM nodes \
+                     WHERE project = ?1 AND name LIKE ?2 AND label = 'Character' \
+                     LIMIT 5"
+                ) {
+                    if let Ok(rows) = stmt.query_map(rusqlite::params![project, pattern], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                    }) {
+                        let char_ids: Vec<(i64, String)> = rows.flatten().collect();
+                        if char_ids.is_empty() {
+                            summary = format!("未找到角色: {}", char_name);
+                        } else {
+                            for (id, name) in &char_ids {
+                                nodes.push(GraphNode {
+                                    id: *id, name: name.clone(), label: "Character".to_string(),
+                                    group: "character".to_string(),
+                                    props: serde_json::Value::Object(Default::default()),
+                                    status: String::new(),
+                                });
+                            }
+
+                            let ids: Vec<i64> = char_ids.iter().map(|(id, _)| *id).collect();
+                            let placeholders: Vec<String> = ids.iter().enumerate()
+                                .map(|(i, _)| format!("?{}", i + 2)).collect();
+                            let sql = format!(
+                                "SELECT DISTINCT e.target_id, n.name, n.label \
+                                 FROM edges e JOIN nodes n ON e.target_id = n.id \
+                                 WHERE e.source_id IN ({}) AND e.type = 'APPEARS_IN' \
+                                   AND n.project = ?1 AND n.label IN ('Chapter','Scene','Timeline') \
+                                 LIMIT ?{}",
+                                placeholders.join(","), ids.len() + 2,
+                            );
+
+                            let mut p: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(project.to_string())];
+                            for id in &ids { p.push(Box::new(*id)); }
+                            p.push(Box::new(limit as i64));
+                            let refs: Vec<&dyn rusqlite::types::ToSql> = p.iter().map(|x| x.as_ref()).collect();
+
+                            if let Ok(mut stmt) = store.conn.prepare(&sql) {
+                                if let Ok(rows) = stmt.query_map(refs.as_slice(), |r| {
+                                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                                }) {
+                                    for row in rows.flatten() {
+                                        let (ch_id, ch_name, ch_label) = row;
+                                        nodes.push(GraphNode {
+                                            id: ch_id, name: ch_name, label: ch_label,
+                                            group: "file".to_string(),
+                                            props: serde_json::Value::Object(Default::default()),
+                                            status: String::new(),
+                                        });
+                                        for src_id in &ids {
+                                            edges.push(GraphLink { source: *src_id, target: ch_id, edge_type: "APPEARS_IN".to_string() });
+                                        }
+                                    }
+                                }
+                            }
+
+                            let char_label = char_ids.iter().map(|(_, n)| n.as_str()).collect::<Vec<&str>>().join("、");
+                            summary = format!("「{}」出场于 {} 个章节", char_label, edges.len());
+                        }
+                    }
+                }
+            }
+        }
+
+        _ => {
+            summary = format!("未知查询模式: {}（支持: find/connections/shared/appears_in）", params.mode);
+        }
+    }
+
+    Json(GraphQueryResponse { nodes, edges, summary, mode: params.mode })
+}
+
 async fn index_html() -> Html<&'static str> { Html(HTML_PAGE) }
 
 const HTML_PAGE: &str = r###"<!DOCTYPE html>
@@ -499,6 +896,14 @@ body {
 #stats-panel .type-item .typ-val { color:var(--fg-faint); }
 #stats-panel .empty { text-align:center; color:var(--fg-faint); font-size:12px; padding:20px 0; }
 
+/* Query panel */
+.qm-btn.active { border-color:var(--accent) !important; color:var(--accent) !important; background:rgba(29,162,126,0.1) !important; }
+#query-panel .q-item { display:flex; align-items:center; gap:6px; padding:3px 4px; font-size:11px; border-bottom:1px solid rgba(255,255,255,0.03); cursor:pointer; border-radius:4px; transition:background 0.15s; }
+#query-panel .q-item:hover { background:rgba(29,162,126,0.08); }
+#query-panel .q-item .qn { flex:1; color:var(--fg); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#query-panel .q-item .ql { font-size:10px; color:var(--fg-faint); white-space:nowrap; }
+#query-panel .q-item .qd { width:6px; height:6px; border-radius:50%; flex-shrink:0; }
+
 /* Detail */
 #detail {
   position:fixed; top:48px; right:0; bottom:0; z-index:50; width:300px;
@@ -586,10 +991,32 @@ svg.graph { width:100%; height:100%; display:block; }
   <div id="stats-panel">
     <div class="empty">选择项目后查看统计</div>
   </div>
-  <div id="query-panel" style="display:none;flex:1;overflow-y:auto;padding:8px 12px;">
-    <input id="query-input" type="text" placeholder="输入角色名搜索..." style="width:100%;padding:6px 10px;background:var(--bg-card);color:var(--fg);border:1px solid var(--border);border-radius:6px;font-size:12px;outline:none;margin-bottom:8px;">
-    <button onclick="doQuery()" style="width:100%;padding:5px;background:var(--accent);color:#fff;border:none;border-radius:6px;font-size:12px;cursor:pointer;margin-bottom:8px;">🔍 搜索</button>
-    <div id="query-result" class="empty">输入角色名搜索关联关系</div>
+  <div id="query-panel" style="display:none;flex-direction:column;flex:1;overflow-y:auto;padding:8px 12px;">
+    <!-- 模式选择器 -->
+    <div style="display:flex;gap:4px;margin-bottom:8px;flex-wrap:wrap;">
+      <button class="qm-btn active" data-mode="find" onclick="setQMode('find')" style="flex:1;padding:4px 0;border:1px solid var(--border);border-radius:6px;background:var(--bg-card);color:var(--fg-dim);font-size:10px;cursor:pointer;transition:all 0.15s;text-align:center;">🔍 搜节点</button>
+      <button class="qm-btn" data-mode="connections" onclick="setQMode('connections')" style="flex:1;padding:4px 0;border:1px solid var(--border);border-radius:6px;background:var(--bg-card);color:var(--fg-dim);font-size:10px;cursor:pointer;transition:all 0.15s;text-align:center;">🔗 关联</button>
+      <button class="qm-btn" data-mode="shared" onclick="setQMode('shared')" style="flex:1;padding:4px 0;border:1px solid var(--border);border-radius:6px;background:var(--bg-card);color:var(--fg-dim);font-size:10px;cursor:pointer;transition:all 0.15s;text-align:center;">👥 同场</button>
+      <button class="qm-btn" data-mode="appears_in" onclick="setQMode('appears_in')" style="flex:1;padding:4px 0;border:1px solid var(--border);border-radius:6px;background:var(--bg-card);color:var(--fg-dim);font-size:10px;cursor:pointer;transition:all 0.15s;text-align:center;">📖 出场</button>
+    </div>
+    <!-- 标签过滤（仅 find 模式显示） -->
+    <div id="qlabel-row" style="margin-bottom:6px;">
+      <select id="qlabel" style="width:100%;padding:5px 8px;background:var(--bg-card);color:var(--fg);border:1px solid var(--border);border-radius:6px;font-size:11px;outline:none;">
+        <option value="Character">角色</option>
+        <option value="Location">地点</option>
+        <option value="Scene">场景</option>
+        <option value="Chapter,Scene,Timeline">章节/时间线</option>
+        <option value="Character,Location">角色+地点</option>
+        <option value="Character,Location,Scene,Note,Item">全部类型</option>
+      </select>
+    </div>
+    <!-- 搜索输入 -->
+    <div style="display:flex;gap:6px;margin-bottom:4px;">
+      <input id="query-input" type="text" placeholder="输入搜索关键词..." style="flex:1;padding:6px 10px;background:var(--bg-card);color:var(--fg);border:1px solid var(--border);border-radius:6px;font-size:12px;outline:none;">
+      <button onclick="doQuery()" style="padding:5px 12px;background:var(--accent);color:#fff;border:none;border-radius:6px;font-size:12px;cursor:pointer;white-space:nowrap;">搜索</button>
+    </div>
+    <div id="query-mode-hint" style="font-size:10px;color:var(--fg-faint);margin-bottom:8px;">按标签和名字搜索节点</div>
+    <div id="query-result" class="empty">输入关键词开始搜索</div>
   </div>
   <div id="timeline-panel" style="display:none;flex:1;overflow-y:auto;padding:8px 12px;">
     <div class="empty">选择项目后查看时间线</div>
@@ -662,8 +1089,19 @@ function openDetail(d) {
   document.getElementById("detail-name").textContent=d.name;
   document.getElementById("detail-badge").textContent=d.label;
   let html="";
+  // 特殊字段：伏笔状态展示为显眼标签
+  if (d.props && d.props.foreshadow_status) {
+    const fs = d.props.foreshadow_status;
+    const isResolved = fs === 'resolved';
+    html += `<div class="dsection" style="padding:8px 16px">
+      <div style="display:flex;align-items:center;gap:8px">
+        <span style="font-size:14px">${isResolved?'✅':'⏳'}</span>
+        <span style="font-size:12px;font-weight:500;color:${isResolved?'var(--accent)':'#f59e0b'}">${isResolved?'已收回':'待收回'}</span>
+      </div>
+    </div>`;
+  }
   if(d.props&&typeof d.props==="object") {
-    const entries=Object.entries(d.props).filter(([k,v])=>v&&v!=="{}"&&v!=="");
+    const entries=Object.entries(d.props).filter(([k,v])=>v&&v!=="{}"&&v!==""&&k!=="foreshadow_status"&&k!=="type"&&k!=="source"&&k!=="source_line"&&k!=="dedup_key");
     if(entries.length>0) {
       html+=`<div class="dsection"><h3>属性</h3>`;
       entries.forEach(([k,v])=>html+=`<div class="dprop"><span class="dk">${esc(k)}</span><span class="dv">${esc(String(v).slice(0,80))}</span></div>`);
@@ -821,17 +1259,37 @@ async function loadStats() {
   const sp = document.getElementById('stats-panel');
   sp.innerHTML = '<div class="empty">加载中...</div>';
   try {
-    const r = await fetch(`/api/stats?project=${encodeURIComponent(project)}`);
-    const data = await r.json();
+    const [statsRes, tracesRes] = await Promise.all([
+      fetch(`/api/stats?project=${encodeURIComponent(project)}`),
+      fetch(`/api/traces?project=${encodeURIComponent(project)}`),
+    ]);
+    const data = await statsRes.json();
+    const traces = await tracesRes.json();
     sp.dataset.loaded = '1';
-    renderStats(data, project);
+    renderStats(data, traces, project);
   } catch(e) {
     sp.innerHTML = '<div class="empty">加载失败</div>';
   }
 }
 
-function renderStats(data, project) {
+function renderStats(data, traces, project) {
   const s = data.summary;
+
+  // 最新索引记录
+  let traceHtml = '';
+  if (traces.latest) {
+    const t = traces.latest;
+    const ts = t.started_at ? t.started_at.replace('T',' ').slice(0,19) : '--';
+    const modeLabel = t.mode === 'incremental' ? '增量' : '全量';
+    traceHtml = `<div style="font-size:10px;color:var(--fg-faint);margin-bottom:8px;padding:6px 8px;background:var(--bg-card);border:1px solid var(--border);border-radius:6px;display:flex;gap:8px;flex-wrap:wrap;">
+      <span>🕐 ${ts}</span>
+      <span>⏱ ${t.duration_ms}ms</span>
+      <span>📄 ${t.files_scanned} 文件·${t.files_changed} 变更</span>
+      <span>📦 ${t.nodes_total} 节点·${t.edges_total} 边</span>
+      <span style="color:var(--accent)">${modeLabel}</span>
+    </div>`;
+  }
+
   // 摘要卡片
   let html = '<div class="card-row">' +
     `<div class="card"><div class="num">${s.total_nodes}</div><div class="lbl">总节点</div></div>` +
@@ -839,6 +1297,8 @@ function renderStats(data, project) {
     `<div class="card"><div class="num">${data.character_appearances.length}</div><div class="lbl">角色数</div></div>` +
     `<div class="card"><div class="num">${data.chapter_stats.length}</div><div class="lbl">章节数</div></div>` +
   '</div>';
+
+  html = traceHtml + html; // 前置 traces 信息
 
   // 角色出场排行
   if (data.character_appearances.length > 0) {
@@ -883,33 +1343,113 @@ function renderStats(data, project) {
   document.getElementById('stats-panel').innerHTML = html;
 }
 
-// 图查询
+// 当前查询模式
+let currentQMode = 'find';
+
+// 切换查询模式
+function setQMode(mode) {
+  currentQMode = mode;
+  document.querySelectorAll('.qm-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.mode === mode);
+  });
+  const showLabel = mode === 'find';
+  document.getElementById('qlabel-row').style.display = showLabel ? '' : 'none';
+  const hints = {
+    find: '按标签和名字搜索节点',
+    connections: '输入节点名，查看它关联的所有节点和边',
+    shared: '输入章节名，查看该章所有登场角色',
+    appears_in: '输入角色名，查看它出现在哪些章节',
+  };
+  document.getElementById('query-mode-hint').textContent = hints[mode] || '';
+  const ph = { find: '输入搜索关键词...', connections: '输入角色/地点名...', shared: '输入章节名...', appears_in: '输入角色名...' };
+  document.getElementById('query-input').placeholder = ph[mode] || '输入关键词...';
+}
+
+// 节点颜色点
+function nodeDot(group) {
+  const c = COLORS[group] || COLORS.other;
+  return `<span class="qd" style="background:${c}"></span>`;
+}
+
+// 图查询（POST /api/graph-query）
 async function doQuery() {
   const project = document.getElementById('project-select').value;
   const q = document.getElementById('query-input').value.trim();
-  if (!project || !q) { document.getElementById('query-result').innerHTML = '<div class="empty">请输入角色名</div>'; return; }
+  if (!project || !q) { document.getElementById('query-result').innerHTML = '<div class="empty">请输入关键词</div>'; return; }
   const el = document.getElementById('query-result');
   el.innerHTML = '<div class="empty">搜索中...</div>';
+
+  const labels = document.getElementById('qlabel').value;
+  const body = {
+    mode: currentQMode,
+    name: q,
+    node_name: q,
+    labels: labels ? labels.split(',') : ['Character'],
+    limit: 60,
+  };
+
   try {
-    const r = await fetch(`/api/query?project=${encodeURIComponent(project)}&q=${encodeURIComponent(q)}`);
+    const r = await fetch('/api/graph-query', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
     const data = await r.json();
-    if (data.nodes.length === 0) {
+
+    if (!data.nodes || data.nodes.length === 0) {
       el.innerHTML = `<div class="empty">${esc(data.summary)}</div>`;
       return;
     }
-    let html = `<div style="font-size:11px;color:var(--fg-dim);margin-bottom:6px">${esc(data.summary)}</div>`;
-    data.nodes.forEach(n => {
-      html += `<div class="type-item"><span class="typ-name">${esc(n.name)}</span><span class="typ-val">${esc(n.label)}</span></div>`;
+
+    // 去重
+    const seen = new Set();
+    const uniqueNodes = data.nodes.filter(n => {
+      const k = n.id + n.name;
+      return seen.has(k) ? false : seen.add(k);
     });
-    if (data.links.length > 0) {
-      html += '<div style="font-size:10px;color:var(--fg-faint);margin-top:6px">关联边: '+data.links.length+' 条</div>';
-      data.links.slice(0,20).forEach(l => {
-        html += `<div style="font-size:10px;color:var(--fg-faint);padding:1px 0">#${l.source} --[${l.edge_type}]--> #${l.target}</div>`;
+
+    let html = `<div style="font-size:11px;color:var(--fg-dim);margin-bottom:6px">${esc(data.summary)}</div>`;
+
+    if (currentQMode === 'find') {
+      // 搜节点：列表展示
+      uniqueNodes.forEach(n => {
+        html += `<div class="q-item">${nodeDot(n.group)}<span class="qn">${esc(n.name)}</span><span class="ql">${esc(n.label)}</span></div>`;
+      });
+    } else if (currentQMode === 'connections') {
+      // 关联：主节点高亮 + 关联列表
+      uniqueNodes.forEach(n => {
+        const isMain = q.split(/[,，\s]+/).some(t => t && n.name.includes(t));
+        const style = isMain ? 'color:var(--accent);font-weight:600' : '';
+        html += `<div class="q-item"><span class="qd" style="background:${COLORS[n.group]||COLORS.other}"></span><span class="qn" style="${style}">${esc(n.name)}</span><span class="ql">${esc(n.label)}</span></div>`;
+      });
+      if (data.edges && data.edges.length > 0) {
+        html += `<div style="font-size:10px;color:var(--fg-faint);margin-top:6px;padding-top:4px;border-top:1px solid var(--border)">🔗 ${data.edges.length} 条关联边</div>`;
+      }
+    } else if (currentQMode === 'shared' || currentQMode === 'appears_in') {
+      // 同场/出场：按角色和章节分组展示
+      const chars = uniqueNodes.filter(n => n.group === 'character');
+      const chaps = uniqueNodes.filter(n => n.group === 'file' || n.group === 'scene');
+      if (currentQMode === 'shared') {
+        // 先章节，后角色
+        chaps.forEach(n => html += `<div class="q-item">📖 <span class="qn">${esc(n.name)}</span><span class="ql">章节</span></div>`);
+        html += `<div style="font-size:10px;color:var(--fg-dim);margin:4px 0 2px">🎭 登场角色 (${chars.length})</div>`;
+        chars.forEach(n => html += `<div class="q-item">${nodeDot(n.group)}<span class="qn">${esc(n.name)}</span><span class="ql">${esc(n.label)}</span></div>`);
+      } else {
+        // 先角色，后章节
+        chars.forEach(n => html += `<div class="q-item">🎭 <span class="qn">${esc(n.name)}</span><span class="ql">角色</span></div>`);
+        html += `<div style="font-size:10px;color:var(--fg-dim);margin:4px 0 2px">📖 出场章节 (${chaps.length})</div>`;
+        chaps.forEach(n => html += `<div class="q-item">${nodeDot(n.group)}<span class="qn">${esc(n.name)}</span><span class="ql">${esc(n.label)}</span></div>`);
+      }
+    } else {
+      // 兜底
+      uniqueNodes.forEach(n => {
+        html += `<div class="q-item">${nodeDot(n.group)}<span class="qn">${esc(n.name)}</span><span class="ql">${esc(n.label)}</span></div>`;
       });
     }
+
     el.innerHTML = html;
   } catch(e) {
-    el.innerHTML = '<div class="empty">查询失败</div>';
+    el.innerHTML = '<div class="empty">查询失败: ' + esc(e.message) + '</div>';
   }
 }
 // 回车触发搜索

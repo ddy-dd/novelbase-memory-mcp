@@ -104,6 +104,7 @@ struct ForeshadowInfo {
     source: String,      // 伏笔所在（如 "判词"）
     target: String,      // 指向什么（如 "人物结局"）
     description: String, // 描述
+    status: String,      // "pending" 待收回 / "resolved" 已收回
 }
 
 /// 反转信息
@@ -331,6 +332,8 @@ impl PipelinePass for ParseChapterPass {
                 src.properties.insert("type", "foreshadow");
                 src.properties.insert("description", fw.description.as_str());
                 src.properties.insert("source", parsed.source.as_str());
+                // 🏷️ 伏笔状态：pending（待收回）/ resolved（已收回）
+                src.properties.insert("foreshadow_status", fw.status.as_str());
                 let src_id = ctx.graph.upsert_node(src);
                 let mut tgt = Node::new(&project_name, NodeLabel::Note, &fw.target, &tgt_qn);
                 tgt.properties.insert("type", "foreshadow_target");
@@ -339,7 +342,8 @@ impl PipelinePass for ParseChapterPass {
                 let mut edge = Edge::new(&project_name, src_id, tgt_id, EdgeType::Foreshadows);
                 edge.properties.insert("description", fw.description.as_str());
                 ctx.graph.insert_edge(edge);
-                println!("  伏笔: {} → {}", fw.source, fw.target);
+                let status_label = if fw.status == "resolved" { "✅ 已收回" } else { "⏳ 待收回" };
+                println!("  伏笔: {} → {} [{}]", fw.source, fw.target, status_label);
             }
 
             // ── 处理反转 ──
@@ -735,7 +739,11 @@ impl ParseChapterPass {
     /// 解析 `## 伏笔` 章节
     ///
     /// 格式：
-    /// - `- 判词 → 人物结局：金陵十二钗判词预示命运`
+    /// - `- 判词 → 人物结局：金陵十二钗判词预示命运（已收回）`
+    /// - `- 判词 → 人物结局：金陵十二钗判词预示命运（待收回）`
+    /// - `- 判词 → 人物结局：金陵十二钗判词预示命运 ✅`
+    ///
+    /// 状态标记写在末尾，没标记则默认待收回
     fn extract_foreshadows(content: &str) -> Vec<ForeshadowInfo> {
         let mut result = Vec::new();
         let mut in_section = false;
@@ -752,16 +760,43 @@ impl ParseChapterPass {
                 // 格式：来源 → 目标：描述
                 if let Some((arrow_part, desc)) = item.split_once('：').or_else(|| item.split_once(':')) {
                     if let Some((src, tgt)) = arrow_part.split_once("→").or_else(|| arrow_part.split_once("->")) {
+                        let raw_desc = desc.trim();
+                        // 从描述中提取状态标记
+                        let (clean_desc, status) = Self::parse_foreshadow_status(raw_desc);
                         result.push(ForeshadowInfo {
                             source: src.trim().to_string(),
                             target: tgt.trim().to_string(),
-                            description: desc.trim().to_string(),
+                            description: clean_desc,
+                            status,
                         });
                     }
                 }
             }
         }
         result
+    }
+
+    /// 从伏笔描述中提取状态标记
+    ///
+    /// 返回 (清理后的描述, 状态)
+    /// 状态: "pending"（待收回）/ "resolved"（已收回）
+    fn parse_foreshadow_status(desc: &str) -> (String, String) {
+        // 按优先级匹配
+        let markers = [
+            ("（已收回）", "resolved"),
+            ("（待收回）", "pending"),
+            ("(已收回)", "resolved"),
+            ("(待收回)", "pending"),
+            (" ✅", "resolved"),
+            (" ⏳", "pending"),
+        ];
+        for (marker, status) in &markers {
+            if let Some(rest) = desc.strip_suffix(marker) {
+                return (rest.trim().to_string(), status.to_string());
+            }
+        }
+        // 默认待收回
+        (desc.to_string(), "pending".to_string())
     }
 
     /// 解析 `## 反转` 章节

@@ -4,6 +4,7 @@ use thiserror::Error;
 mod node;
 mod edge;
 pub mod file_hashes;
+pub mod traces;
 pub mod vectors;
 
 //Store错误枚举

@@ -146,18 +146,51 @@ fn run_ui_with_watch(port: u16, project: Option<&str>) -> anyhow::Result<()> {
             if !std::path::Path::new(&repo_path_str).exists() {
                 return;
             }
-            {
+            let start = std::time::Instant::now();
+            let (files_scanned, changed_qns) = {
                 let mut ctx = pipeline::context::Context::new(
                     &project_watch, &repo_path_str, &store, &mut graph, &cancelled, "original",
                 );
+                ctx.is_incremental = true; // 增量模式：只处理有变化的文件
+
                 let pipeline = pipeline::Pipeline::new(vec![
                     Box::new(pipeline::passes::discover::DiscoverPass),
                     Box::new(pipeline::passes::parse_chapter::ParseChapterPass),
                     Box::new(pipeline::passes::embed::EmbeddingPass),
                 ]);
                 let _ = pipeline.run(&mut ctx);
+                (ctx.files_scanned, ctx.changed_file_qns.clone())
+            }; // ctx 被 drop，graph 可用
+
+            // 增量模式：在 dump 前清理被修改文件的旧边
+            for qn in &changed_qns {
+                if let Ok(Some(file_node)) = store.find_node_by_qn(&project_watch, qn) {
+                    if let Ok(edges) = store.find_edges_for_node(file_node.id) {
+                        for edge in &edges {
+                            let _ = store.delete_edge(edge.id);
+                        }
+                    }
+                }
             }
             let _ = graph.dump_to_store(&store);
+
+            // 写入索引记录（不阻塞主流程）
+            let duration_ms = start.elapsed().as_millis() as i64;
+            if let Ok(nodes_total) = store.count_nodes(&project_watch) {
+                if let Ok(edges_total) = store.count_edges(&project_watch) {
+                    let _ = store.insert_trace(&store::traces::Trace {
+                        id: None,
+                        project: project_watch.clone(),
+                        started_at: String::new(),
+                        duration_ms,
+                        files_scanned: files_scanned as i64,
+                        files_changed: changed_qns.len() as i64,
+                        nodes_total,
+                        edges_total,
+                        mode: "incremental".to_string(),
+                    });
+                }
+            }
         };
 
         if let Err(e) = watcher::NovelWatcher::start(&repo_path, callback, cancel_watcher) {
@@ -352,10 +385,10 @@ fn import_file(path: &str, project: Option<&str>, source: Option<&str>) -> anyho
     // 创建 Pipeline 并运行
     let mut graph = pipeline::graph_buf::GraphBuffer::new(&project_name);
     let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let start = std::time::Instant::now();
 
-    // 💡 大括号创建一个作用域——pipeline 跑完后 ctx 自动释放
-    //    这样 ctx 借用的 &mut graph 才会归还，后面才能调用 graph.dump_to_store
-    {
+    // 收集 pipeline 运行结果
+    let (files_scanned, files_changed) = {
         let source_str = source.unwrap_or("original");
         let mut ctx = pipeline::context::Context::new(
             &project_name,
@@ -373,17 +406,35 @@ fn import_file(path: &str, project: Option<&str>, source: Option<&str>) -> anyho
         ]);
 
         pipeline.run(&mut ctx)?;
-    } // 👈 ctx 在这里被 drop，graph 的借用结束
+        (ctx.files_scanned, ctx.changed_file_qns.len())
+    }; // 👈 ctx 在这里被 drop，graph 的借用结束
 
     // 把内存中的图数据刷到 SQLite
-    // 💡 dump_to_store 会更新 graph 里 node 的 ID（临时 ID → SQLite 真实 ID）
     graph.dump_to_store(&store)?;
 
+    let duration_ms = start.elapsed().as_millis() as i64;
+    let nodes_total = store.count_nodes(&project_name).unwrap_or(0);
+    let edges_total = store.count_edges(&project_name).unwrap_or(0);
+
+    // 写入索引记录
+    store_ok(store.insert_trace(&store::traces::Trace {
+        id: None,
+        project: project_name.clone(),
+        started_at: String::new(),
+        duration_ms,
+        files_scanned: files_scanned as i64,
+        files_changed: files_changed as i64,
+        nodes_total,
+        edges_total,
+        mode: if files_changed > 0 { "full".to_string() } else { "incremental".to_string() },
+    }))?;
+
     println!(
-        "✅ 导入完成: 项目 '{}'，{} 个节点，{} 条边",
+        "✅ 导入完成: 项目 '{}'，{} 个节点，{} 条边（{}ms）",
         project_name,
         graph.node_count(),
-        graph.edge_count()
+        graph.edge_count(),
+        duration_ms,
     );
     Ok(())
 }
