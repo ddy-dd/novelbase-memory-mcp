@@ -23,12 +23,12 @@ pub struct GraphBuffer {
     edges: HashMap<i64, Edge>,
     /// qualified_name → id 的索引（用于快速查找）
     qn_index: HashMap<String, i64>,
-    /// (source_id, target_id, type) → edge_id 的组合键索引
+    /// (source_id, target_id, type, key_ext) → edge_id 的组合键索引
     ///
     /// 💡 对应 C 版的 edge_by_key 哈希表
-    ///    用 `(src, tgt, type_str)` 三元组做 key
-    ///    插入前先查这个表，如果 key 已存在就返回旧 ID，不重复插入
-    edge_by_key: HashMap<(i64, i64, String), i64>,
+    ///    用 `(src, tgt, type_str, key_ext)` 四元组做 key
+    ///    key_ext 支持同一对节点间多个同类型边（如 rival/friend 两种 RELATED_TO）
+    edge_by_key: HashMap<(i64, i64, String, String), i64>,
     /// 下一个可用 ID
     next_id: i64,
 }
@@ -82,11 +82,13 @@ impl GraphBuffer {
 
     /// 插入边（有去重）
     ///
-    /// 💡 先查 edge_by_key，如果 (source_id, target_id, type) 已存在
-    ///    就直接返回旧 ID，不创建新边——防止 repeat 插入
+    /// 💡 先查 edge_by_key，如果 (source_id, target_id, type, key_ext) 已存在
+    ///    就直接返回旧 ID，不创建新边——防止重复插入
+    ///    key_ext 从 properties.dedup_key 获取，支持同节点间多类型关系
     ///    对应 C 版的 cbm_gbuf_insert_edge 去重逻辑
     pub fn insert_edge(&mut self, mut edge: Edge) -> i64 {
-        let key = (edge.source_id, edge.target_id, edge.edge_type.as_str().to_string());
+        let key_ext = edge.properties.get_str("dedup_key").unwrap_or("").to_string();
+        let key = (edge.source_id, edge.target_id, edge.edge_type.as_str().to_string(), key_ext);
         if let Some(&existing_id) = self.edge_by_key.get(&key) {
             return existing_id;
         }
@@ -155,7 +157,8 @@ impl GraphBuffer {
     /// 删除边
     pub fn delete_edge(&mut self, id: i64) -> bool {
         if let Some(edge) = self.edges.remove(&id) {
-            let key = (edge.source_id, edge.target_id, edge.edge_type.as_str().to_string());
+            let key_ext = edge.properties.get_str("dedup_key").unwrap_or("").to_string();
+            let key = (edge.source_id, edge.target_id, edge.edge_type.as_str().to_string(), key_ext);
             self.edge_by_key.remove(&key);
             true
         } else {
@@ -195,8 +198,9 @@ impl GraphBuffer {
             }
         }
         for (_, edge) in src.edges {
-            // 用组合键去重
-            let key = (edge.source_id, edge.target_id, edge.edge_type.as_str().to_string());
+            // 用组合键去重（含 key_ext）
+            let key_ext = edge.properties.get_str("dedup_key").unwrap_or("").to_string();
+            let key = (edge.source_id, edge.target_id, edge.edge_type.as_str().to_string(), key_ext);
             if !self.edge_by_key.contains_key(&key) {
                 let new_id = self.next_id;
                 self.next_id += 1;

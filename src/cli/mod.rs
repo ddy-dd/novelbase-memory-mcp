@@ -60,6 +60,9 @@ pub enum Commands {
         /// 项目名（默认 "default"）
         #[arg(long)]
         project: Option<String>,
+        /// 监听 .md 文件变更自动重索引
+        #[arg(long)]
+        watch: bool,
     },
     /// CLI 模式：执行单次操作
     #[command(subcommand)]

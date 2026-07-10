@@ -19,7 +19,7 @@ pub enum StoreError {
 
 //连接数据库
 pub struct Store {
-    conn: Connection,
+    pub conn: Connection,
 }
 
 impl Store {
@@ -83,6 +83,31 @@ impl Store {
         // 向量搜索：注册余弦函数 + 创建向量表
         let _ = vectors::register_cosine_function(&self.conn);
         let _ = vectors::create_vector_tables(&self.conn);
+
+        // 迁移：如果 edges 表缺少 key_ext 列（旧 schema），加列 + 重建唯一约束
+        let has_key_ext = self.conn.prepare("SELECT key_ext FROM edges WHERE 0").is_ok();
+        if !has_key_ext {
+            log::info!("检测到旧版 edges 表，迁移 key_ext 列...");
+            // 先把旧数据搬到临时表
+            self.conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS edges_old AS SELECT * FROM edges;
+                 DROP TABLE edges;
+                 CREATE TABLE edges (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     project TEXT NOT NULL REFERENCES projects(name) ON DELETE CASCADE,
+                     source_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                     target_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                     type TEXT NOT NULL,
+                     properties TEXT NOT NULL DEFAULT '{}',
+                     key_ext TEXT NOT NULL DEFAULT '',
+                     UNIQUE(source_id, target_id, type, key_ext)
+                 );
+                 INSERT INTO edges (id, project, source_id, target_id, type, properties, key_ext)
+                     SELECT id, project, source_id, target_id, type, properties, '' FROM edges_old;
+                 DROP TABLE edges_old;"
+            )?;
+            log::info!("迁移完成");
+        }
 
         Ok(())
     }

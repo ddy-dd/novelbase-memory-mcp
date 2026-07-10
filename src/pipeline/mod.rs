@@ -16,6 +16,7 @@
 
 pub mod context;
 pub mod graph_buf;
+pub mod novelignore;
 pub mod passes;
 
 use context::Context;

@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     );
 
 -- 边表（节点之间的关系）
+-- key_ext 用于细粒度去重：如果 properties 里有 "dedup_key"，
+-- 则作为唯一约束的一部分，允许同一对节点之间有多个同类型的边
 CREATE TABLE IF NOT EXISTS edges (
                                      id INTEGER PRIMARY KEY AUTOINCREMENT,
                                      project TEXT NOT NULL REFERENCES projects(name) ON DELETE CASCADE,
@@ -27,7 +29,8 @@ CREATE TABLE IF NOT EXISTS edges (
     target_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
     type TEXT NOT NULL,
     properties TEXT NOT NULL DEFAULT '{}',
-    UNIQUE(source_id, target_id, type)
+    key_ext TEXT NOT NULL DEFAULT '',
+    UNIQUE(source_id, target_id, type, key_ext)
     );
 
 -- 文件哈希表（用于增量导入时跳过未修改的文件）

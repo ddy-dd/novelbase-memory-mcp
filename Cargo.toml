@@ -27,6 +27,7 @@ env_logger = "0.11"
 
 # ── 时间处理（时间线管理需要） ──
 chrono = { version = "0.4", features = ["serde"] }
+notify = "7"
 thiserror = "2.0.18"
 
 # ── 并行迭代器（对应 C 版的 pthreads） ──

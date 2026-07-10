@@ -42,11 +42,15 @@ impl super::Store {
     /// 💡 对齐 C 版：ON CONFLICT 时用 json_patch 合并 properties
     ///    第二次导入携带的新属性会与已有的合并，不会丢失
     ///    RETURNING id 一次 SQL 返回真实 ID
+    ///
+    /// + key_ext: 如果 properties 里有 "dedup_key"，作为唯一约束的一部分
+    ///   允许同一对节点之间有多个同类型的边（如 rival 和 friend 两种 RELATED_TO）
     pub fn insert_edge(&self, edge: &Edge) -> Result<i64, super::StoreError> {
+        let key_ext = edge.properties.get_str("dedup_key").unwrap_or("").to_string();
         let id: i64 = self.conn.query_row(
-            "INSERT INTO edges (project, source_id, target_id, type, properties)
-               VALUES (?1, ?2, ?3, ?4, ?5)
-               ON CONFLICT(source_id, target_id, type) DO UPDATE SET
+            "INSERT INTO edges (project, source_id, target_id, type, properties, key_ext)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+               ON CONFLICT(source_id, target_id, type, key_ext) DO UPDATE SET
                    properties = json_patch(properties, excluded.properties)
                RETURNING id",
             rusqlite::params![
@@ -55,6 +59,7 @@ impl super::Store {
                   edge.target_id,
                   edge.edge_type.as_str(),
                   edge.properties.to_json(),
+                  key_ext,
               ],
             |row| row.get::<_, i64>(0),
         )?;
@@ -194,5 +199,35 @@ mod tests {
         assert!(store.delete_edge(id).expect("删除应该成功"));
         assert!(store.find_edge_by_id(id).expect("查询成功").is_none());
         assert!(!store.delete_edge(999).expect("删除不存在应该返回 false"));
+    }
+
+    #[test]
+    fn test_insert_edge_with_dedup_key() {
+        // 同一对节点间可以有多个 RELATED_TO 边，只要 dedup_key 不同
+        let (store, a_id, b_id) = setup_graph();
+
+        let mut edge1 = Edge::new("novel", a_id, b_id, EdgeType::RelatedTo);
+        edge1.properties.insert("dedup_key", "rival");
+        edge1.properties.insert("description", "宿敌");
+        let id1 = store.insert_edge(&edge1).unwrap();
+
+        let mut edge2 = Edge::new("novel", a_id, b_id, EdgeType::RelatedTo);
+        edge2.properties.insert("dedup_key", "friend");
+        edge2.properties.insert("description", "好友");
+        let id2 = store.insert_edge(&edge2).unwrap();
+
+        // dedup_key 不同 → 两条独立边
+        assert_ne!(id1, id2);
+
+        // 相同 dedup_key → 合并（json_patch）
+        let mut edge3 = Edge::new("novel", a_id, b_id, EdgeType::RelatedTo);
+        edge3.properties.insert("dedup_key", "rival");
+        edge3.properties.insert("extra", "追加属性");
+        let id3 = store.insert_edge(&edge3).unwrap();
+        assert_eq!(id1, id3); // 返回同一条边的 ID
+
+        let found = store.find_edge_by_id(id1).unwrap().unwrap();
+        assert_eq!(found.properties.get_str("description"), Some("宿敌"));
+        assert_eq!(found.properties.get_str("extra"), Some("追加属性"));
     }
 }

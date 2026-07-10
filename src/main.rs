@@ -28,6 +28,7 @@ mod models;
 mod pipeline;
 pub mod store;
 mod ui;
+mod watcher;
 // ============================================================
 // 导入
 // ============================================================
@@ -71,7 +72,13 @@ fn main() -> anyhow::Result<()> {
     // 编译器会检查是否穷举了所有变体
     match cli.command {
         Commands::Server => run_server(),
-        Commands::Ui { port, project } => run_ui(port, project.as_deref()),
+        Commands::Ui { port, project, watch } => {
+            if watch {
+                run_ui_with_watch(port, project.as_deref())
+            } else {
+                run_ui(port, project.as_deref())
+            }
+        }
         Commands::Cli(cmd) => run_cli_command(cmd),
         Commands::Init { name, path } => init_project(&name, path.as_deref()),
         Commands::Config { action } => handle_config(action),
@@ -101,6 +108,70 @@ fn run_ui(port: u16, _project: Option<&str>) -> anyhow::Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     let server = ui::UIServer::new(DB_PATH);
     rt.block_on(server.run(port))?;
+    Ok(())
+}
+
+/// 启动 Web UI + 文件监听
+fn run_ui_with_watch(port: u16, project: Option<&str>) -> anyhow::Result<()> {
+    info!("Web UI 模式 + 文件监听 (端口 {})", port);
+    let project_name = project.unwrap_or("default").to_string();
+    let db_path = DB_PATH.to_string();
+    let repo_path = format!("{}/novelbase", project_name);
+
+    // 确保项目存在
+    {
+        let store = store_ok(Store::open(&db_path))?;
+        store_ok(store.ensure_project(&project_name))?;
+    }
+
+    // 在后台线程启动文件监听
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_watcher = cancel.clone();
+    let project_watch = project_name.clone();
+    let db_watch = db_path.clone();
+
+    std::thread::spawn(move || {
+        let callback = move |_filename: &str| {
+            // 变更时重索引整个目录
+            let store = match Store::open(&db_watch) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("  ⚠️ 重索引失败: {}", e);
+                    return;
+                }
+            };
+            let mut graph = pipeline::graph_buf::GraphBuffer::new(&project_watch);
+            let cancelled = std::sync::atomic::AtomicBool::new(false);
+            let repo_path_str = format!("{}/novelbase", project_watch);
+            if !std::path::Path::new(&repo_path_str).exists() {
+                return;
+            }
+            {
+                let mut ctx = pipeline::context::Context::new(
+                    &project_watch, &repo_path_str, &store, &mut graph, &cancelled, "original",
+                );
+                let pipeline = pipeline::Pipeline::new(vec![
+                    Box::new(pipeline::passes::discover::DiscoverPass),
+                    Box::new(pipeline::passes::parse_chapter::ParseChapterPass),
+                    Box::new(pipeline::passes::embed::EmbeddingPass),
+                ]);
+                let _ = pipeline.run(&mut ctx);
+            }
+            let _ = graph.dump_to_store(&store);
+        };
+
+        if let Err(e) = watcher::NovelWatcher::start(&repo_path, callback, cancel_watcher) {
+            eprintln!("  ⚠️ 文件监听启动失败: {}", e);
+        }
+    });
+
+    // 在前台运行 Web UI
+    let rt = tokio::runtime::Runtime::new()?;
+    let server = ui::UIServer::new(&db_path);
+    rt.block_on(server.run(port))?;
+
+    // UI 退出时停止监听
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 

@@ -36,6 +36,11 @@ fn row_2_node(row: &rusqlite::Row) -> rusqlite::Result<Node> {
 
 impl super::Store{
     //插入或更新节点
+    ///
+    /// 💡 冲突时的行为（C 版取经）：
+    ///    - name: 更新（可能有更完整的名字）
+    ///    - label/file_path/行号: 保留旧的（首次写入优先）
+    ///    - properties: json_patch 合并（两章的数据都保留）
     pub fn upsert_node(&self, node: &Node) -> Result<i64, super::StoreError> {
         // 💡 RETURNING id 一次 SQL 完成插入/更新 + 返回 ID
         //    比 execute + SELECT 两次查询更高效
@@ -43,12 +48,12 @@ impl super::Store{
             "INSERT INTO nodes (project, label, name, qualified_name, file_path, start_line, end_line, properties)
                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                ON CONFLICT(project, qualified_name) DO UPDATE SET
-                   label = excluded.label,
                    name = excluded.name,
-                   file_path = excluded.file_path,
-                   start_line = excluded.start_line,
-                   end_line = excluded.end_line,
-                   properties = excluded.properties
+                   label = COALESCE(NULLIF(excluded.label, ''), nodes.label),
+                   file_path = COALESCE(excluded.file_path, nodes.file_path),
+                   start_line = COALESCE(excluded.start_line, nodes.start_line),
+                   end_line = COALESCE(excluded.end_line, nodes.end_line),
+                   properties = json_patch(nodes.properties, excluded.properties)
                RETURNING id",
             rusqlite::params![
                   node.project,
@@ -249,6 +254,30 @@ mod tests {
 
         assert_eq!(found.name, "张三（改）");
         assert_eq!(found.properties.get_str("alias"), Some("小张"));
+    }
+
+    #[test]
+    fn test_upsert_merges_properties() {
+        // 验证 json_patch 合并：两次插入同一个节点，属性应该合并不覆盖
+        let store = Store::open_memory().expect("创建内存数据库");
+        store.ensure_project("p1").unwrap();
+
+        let mut node1 = Node::new("p1", NodeLabel::Character, "张三", "p1.张三");
+        node1.properties.insert("appearance", "高大");
+        store.upsert_node(&node1).unwrap();
+
+        let mut node2 = Node::new("p1", NodeLabel::Character, "张三", "p1.张三");
+        node2.properties.insert("personality", "勇敢");
+        store.upsert_node(&node2).unwrap();
+
+        let found = store.find_node_by_qn("p1", "p1.张三")
+            .expect("查询成功")
+            .expect("应该存在");
+
+        // 第一次的属性被保留了
+        assert_eq!(found.properties.get_str("appearance"), Some("高大"));
+        // 第二次的属性也合并进来了
+        assert_eq!(found.properties.get_str("personality"), Some("勇敢"));
     }
 
     #[test]
