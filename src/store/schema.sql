@@ -66,3 +66,12 @@ CREATE TABLE IF NOT EXISTS traces (
     mode TEXT NOT NULL DEFAULT 'full'
 );
 CREATE INDEX IF NOT EXISTS idx_traces_project ON traces(project, started_at);
+
+-- 配置表（项目级别的键值存储）
+CREATE TABLE IF NOT EXISTS config (
+    project TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (project, key)
+);

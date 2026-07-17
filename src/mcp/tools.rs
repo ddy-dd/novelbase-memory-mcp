@@ -170,6 +170,97 @@ pub fn all_tools() -> Vec<ToolDef> {
                 "required": ["project"]
             }),
         },
+        // ══════════════════════════════════════════════════════════
+        // 新增 6 个 MCP 工具（对齐 codebase-memory-mcp）
+        // ══════════════════════════════════════════════════════════
+        ToolDef {
+            name: "get_story_overview",
+            description: "获取故事全景概览——角色/地点/章节/伏笔/故事线/索引状态 一键总览",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "项目名"}
+                },
+                "required": ["project"]
+            }),
+        },
+        ToolDef {
+            name: "get_writing_context",
+            description: "获取当前章节的写作上下文——出场角色/地点/待收回伏笔/冲突/故事线",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "项目名"},
+                    "chapter_name": {"type": "string", "description": "章节名，如「第一章」"}
+                },
+                "required": ["project", "chapter_name"]
+            }),
+        },
+        ToolDef {
+            name: "detect_changes",
+            description: "检测项目的最近变更（基于 git diff）——新增/修改/删除的文件",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "项目名"},
+                    "since": {"type": "string", "description": "Git 参照（默认 HEAD~1），如 HEAD~3、v0.1"}
+                },
+                "required": ["project"]
+            }),
+        },
+        ToolDef {
+            name: "trace_plotline",
+            description: "追踪情节线——从某个节点出发沿 FORESHADOWS/LEADS_TO 边探索关联图谱",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "项目名"},
+                    "start_name": {"type": "string", "description": "起始节点名"},
+                    "direction": {
+                        "type": "string",
+                        "enum": ["outbound", "inbound", "both"],
+                        "description": "遍历方向"
+                    },
+                    "depth": {"type": "integer", "description": "遍历深度（默认 3）"}
+                },
+                "required": ["project", "start_name"]
+            }),
+        },
+        ToolDef {
+            name: "query_novel",
+            description: "灵活查询知识图谱——按标签/名字/属性/关联边过滤查询节点",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "项目名"},
+                    "label": {"type": "string", "description": "节点标签过滤（可选）"},
+                    "name_pattern": {"type": "string", "description": "名字模糊匹配（LIKE）"},
+                    "property_query": {"type": "object", "description": "属性条件，如 {\"foreshadow_status\": \"pending\"}"},
+                    "edge_type": {"type": "string", "description": "关联边类型，配合 label 查关联节点"},
+                    "edge_direction": {"type": "string", "enum": ["outbound", "inbound"], "description": "边方向"},
+                    "limit": {"type": "integer", "description": "最大返回数（默认 50）"}
+                },
+                "required": ["project"]
+            }),
+        },
+        ToolDef {
+            name: "manage_config",
+            description: "管理项目配置——获取/设置/列出/删除配置项（auto_index/default_project 等）",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "项目名"},
+                    "action": {
+                        "type": "string",
+                        "enum": ["get", "set", "list", "delete"],
+                        "description": "操作"
+                    },
+                    "key": {"type": "string", "description": "配置键名"},
+                    "value": {"type": "string", "description": "配置值（set 时需要）"}
+                },
+                "required": ["project", "action"]
+            }),
+        },
     ]
 }
 
@@ -245,6 +336,28 @@ struct ListForeshadowsArgs {
     project: String,
 }
 
+// ═══════════════════════════════════════════════════════════════
+// 新增工具参数
+// ═══════════════════════════════════════════════════════════════
+
+#[derive(serde::Deserialize)]
+struct StoryOverviewArgs { project: String }
+
+#[derive(serde::Deserialize)]
+struct WritingContextArgs { project: String, chapter_name: String }
+
+#[derive(serde::Deserialize)]
+struct DetectChangesArgs { project: String, since: Option<String> }
+
+#[derive(serde::Deserialize)]
+struct TracePlotlineArgs { project: String, start_name: String, direction: Option<String>, depth: Option<usize> }
+
+#[derive(serde::Deserialize)]
+struct QueryNovelArgs { project: String, label: Option<String>, name_pattern: Option<String>, property_query: Option<serde_json::Value>, edge_type: Option<String>, edge_direction: Option<String>, limit: Option<usize> }
+
+#[derive(serde::Deserialize)]
+struct ManageConfigArgs { project: String, action: String, key: Option<String>, value: Option<String> }
+
 // ============================================================
 // 工具分发与处理
 // ============================================================
@@ -266,6 +379,12 @@ pub fn dispatch_tool(store: &Store, tool_name: &str, args: serde_json::Value) ->
         "get_project_stats" => handle_get_project_stats(store, args),
         "query_connections" => handle_query_connections(store, args),
         "list_unresolved_foreshadows" => handle_list_unresolved_foreshadows(store, args),
+        "get_story_overview" => handle_get_story_overview(store, args),
+        "get_writing_context" => handle_get_writing_context(store, args),
+        "detect_changes" => handle_detect_changes(store, args),
+        "trace_plotline" => handle_trace_plotline(store, args),
+        "query_novel" => handle_query_novel(store, args),
+        "manage_config" => handle_manage_config(store, args),
         _ => ToolResult::error(format!("未知工具: {}", tool_name)),
     }
 }
@@ -793,21 +912,452 @@ fn handle_list_unresolved_foreshadows(store: &Store, args: serde_json::Value) ->
                     } else { String::new() };
                     lines.push_str(&format!("  ⏳ {} → {} (ID: {})\n", name, desc, id));
                 }
-                lines.push_str(&format!("\n共 {} 个待收回伏笔", results.len()));
-
-                // 同时也查一下已收回的
-                if let Ok(mut stmt2) = store.conn.prepare(
-                    "SELECT COUNT(*) FROM nodes WHERE project = ?1 AND label = 'Note' \
-                     AND json_extract(properties, '$.foreshadow_status') = 'resolved'"
-                ) {
-                    if let Ok(resolved) = stmt2.query_row(rusqlite::params![params.project], |r| r.get::<_, i64>(0)) {
-                        lines.push_str(&format!("\n✅ 已收回: {} 个", resolved));
-                    }
-                }
             }
         }
         Err(e) => return ToolResult::error(format!("查询失败: {}", e)),
     }
 
     ToolResult::text(lines)
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// 新增 6 个工具的处理函数
+// ═══════════════════════════════════════════════════════════════════
+
+/// 获取故事全景概览
+fn handle_get_story_overview(store: &Store, args: serde_json::Value) -> ToolResult {
+    let params: StoryOverviewArgs = match serde_json::from_value(args) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::error(format!("参数解析失败: {}", e)),
+    };
+    if let Err(e) = ensure_project(store, &params.project) { return e; }
+
+    let overview = match store.get_story_overview(&params.project) {
+        Ok(o) => o,
+        Err(e) => return ToolResult::error(format!("查询失败: {}", e)),
+    };
+
+    let mut lines = format!("📊 故事全景 — {}\n\n", params.project);
+    lines.push_str(&format!("📦 总览: {} 节点, {} 条边\n", overview.total_nodes, overview.total_edges));
+    lines.push_str(&format!("📖 章节: {} | 🎬 场景: {} | 📍 地点: {}\n\n",
+        overview.chapter_count, overview.scene_count, overview.location_count));
+
+    lines.push_str("📂 节点类型分布:\n");
+    for nc in &overview.node_type_counts {
+        lines.push_str(&format!("  {}: {}\n", nc.cn_name, nc.count));
+    }
+
+    lines.push_str("\n🔗 边类型分布:\n");
+    for ec in &overview.edge_type_counts {
+        if ec.count > 0 {
+            lines.push_str(&format!("  {}: {}\n", ec.cn_name, ec.count));
+        }
+    }
+
+    if overview.pending_foreshadows > 0 || overview.resolved_foreshadows > 0 {
+        lines.push_str(&format!("\n🎯 伏笔状态: ⏳{} 待收回 / ✅{} 已收回\n",
+            overview.pending_foreshadows, overview.resolved_foreshadows));
+    }
+
+    if !overview.top_characters.is_empty() {
+        lines.push_str("\n🏆 角色出场排行:\n");
+        for c in &overview.top_characters {
+            lines.push_str(&format!("  {}: {} 次\n", c.name, c.appearances));
+        }
+    }
+
+    if !overview.active_plotlines.is_empty() {
+        lines.push_str("\n📜 故事线:\n");
+        for pl in &overview.active_plotlines {
+            lines.push_str(&format!("  📌 {}\n", pl));
+        }
+    }
+
+    // 最近索引信息
+    if let Ok(Some(trace)) = store.get_latest_trace(&params.project) {
+        lines.push_str(&format!("\n🕐 最后索引: {} ({}ms, {})\n",
+            trace.started_at.get(..19).unwrap_or("--"),
+            trace.duration_ms,
+            trace.mode,
+        ));
+    }
+
+    ToolResult::text(lines)
+}
+
+/// 获取写作上下文
+fn handle_get_writing_context(store: &Store, args: serde_json::Value) -> ToolResult {
+    let params: WritingContextArgs = match serde_json::from_value(args) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::error(format!("参数解析失败: {}", e)),
+    };
+    if let Err(e) = ensure_project(store, &params.project) { return e; }
+
+    let ctx = match store.get_writing_context(&params.project, &params.chapter_name) {
+        Ok(c) => c,
+        Err(e) => return ToolResult::error(format!("{}", e)),
+    };
+
+    let mut lines = format!("📖 写作上下文 — {}\n\n", ctx.chapter_name);
+    lines.push_str(&format!("({})\n\n", ctx.recent_changes));
+
+    if !ctx.characters.is_empty() {
+        lines.push_str(&format!("🎭 出场角色 ({} 个):\n", ctx.characters.len()));
+        for c in &ctx.characters {
+            lines.push_str(&format!("  - {}", c.name));
+            if !c.aliases.is_empty() { lines.push_str(&format!("（{}）", c.aliases)); }
+            lines.push_str("\n");
+            if !c.identity.is_empty() { lines.push_str(&format!("    身份: {}\n", c.identity)); }
+            if !c.personality.is_empty() { lines.push_str(&format!("    性格: {}\n", c.personality)); }
+            if !c.motivation.is_empty() { lines.push_str(&format!("    动机: {}\n", c.motivation)); }
+        }
+        lines.push_str("\n");
+    }
+
+    if !ctx.locations.is_empty() {
+        lines.push_str(&format!("📍 地点 ({} 个):\n", ctx.locations.len()));
+        for loc in &ctx.locations { lines.push_str(&format!("  📍 {}\n", loc)); }
+        lines.push_str("\n");
+    }
+
+    if !ctx.active_foreshadows.is_empty() {
+        lines.push_str(&format!("⏳ 待回收伏笔 ({} 个):\n", ctx.active_foreshadows.len()));
+        for fw in &ctx.active_foreshadows {
+            lines.push_str(&format!("  ⏳ {}", fw.name));
+            if !fw.description.is_empty() { lines.push_str(&format!(" → {}", fw.description)); }
+            lines.push_str("\n");
+        }
+        lines.push_str("\n");
+    }
+
+    if !ctx.conflicts.is_empty() {
+        lines.push_str(&format!("⚡ 冲突/笔记 ({} 个):\n", ctx.conflicts.len()));
+        for c in &ctx.conflicts { lines.push_str(&format!("  ⚡ {}\n", c)); }
+        lines.push_str("\n");
+    }
+
+    if !ctx.connected_plotlines.is_empty() {
+        lines.push_str(&format!("📜 关联故事线 ({} 条):\n", ctx.connected_plotlines.len()));
+        for pl in &ctx.connected_plotlines { lines.push_str(&format!("  📌 {}\n", pl)); }
+    }
+
+    ToolResult::text(lines)
+}
+
+/// 检测变更
+fn handle_detect_changes(store: &Store, args: serde_json::Value) -> ToolResult {
+    let params: DetectChangesArgs = match serde_json::from_value(args) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::error(format!("参数解析失败: {}", e)),
+    };
+    if let Err(e) = ensure_project(store, &params.project) { return e; }
+
+    let since = params.since.as_deref().unwrap_or("HEAD~1");
+    let changes = match store.get_recent_changes(&params.project, since) {
+        Ok(c) => c,
+        Err(e) => return ToolResult::error(format!("查询变更失败: {}", e)),
+    };
+
+    if changes.is_empty() {
+        return ToolResult::text(format!("📋 自 {} 以来无变更（或不是 git 仓库）", since));
+    }
+
+    let mut lines = format!("📋 变更检测 (自 {}):\n\n", since);
+    let mut adds = 0; let mut mods = 0; let mut dels = 0;
+
+    for change in &changes {
+        let status = change["status"].as_str().unwrap_or("");
+        let file_path = change["file_path"].as_str().unwrap_or("");
+        match status {
+            "A" => { adds += 1; lines.push_str(&format!("  🟢 新增: {}\n", file_path)); }
+            "M" => { mods += 1; lines.push_str(&format!("  🟡 修改: {}\n", file_path)); }
+            "D" => { dels += 1; lines.push_str(&format!("  🔴 删除: {}\n", file_path)); }
+            _ => { lines.push_str(&format!("  ⚪ {}: {}\n", status, file_path)); }
+        }
+    }
+
+    lines.push_str(&format!("\n总计: {} 新增, {} 修改, {} 删除", adds, mods, dels));
+    ToolResult::text(lines)
+}
+
+/// 追踪情节线（BFS 沿 FORESHADOWS/LEADS_TO 边遍历）
+fn handle_trace_plotline(store: &Store, args: serde_json::Value) -> ToolResult {
+    let params: TracePlotlineArgs = match serde_json::from_value(args) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::error(format!("参数解析失败: {}", e)),
+    };
+    if let Err(e) = ensure_project(store, &params.project) { return e; }
+
+    let qn = format!("{}.{}", params.project, params.start_name);
+    let start = match store.find_node_by_qn(&params.project, &qn) {
+        Ok(Some(n)) => n,
+        Ok(None) => return ToolResult::error(format!("未找到节点: {}", params.start_name)),
+        Err(e) => return ToolResult::error(format!("查询失败: {}", e)),
+    };
+
+    let depth = params.depth.unwrap_or(3);
+    let direction = params.direction.as_deref().unwrap_or("both");
+
+    // BFS 遍历
+    use std::collections::{HashSet, VecDeque};
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    let mut path: Vec<(String, String, String, usize)> = Vec::new();
+
+    visited.insert(start.id);
+    queue.push_back((start.id, 0usize, String::new()));
+
+    while let Some((node_id, level, incoming_edge)) = queue.pop_front() {
+        if level > depth { continue; }
+
+        if level > 0 {
+            if let Ok(Some(node)) = store.find_node_by_id(node_id) {
+                let cn = crate::models::NodeLabel::from_str(node.label.as_str())
+                    .map(|l| l.cn_name()).unwrap_or("未知");
+                path.push((node.name, cn.to_string(), incoming_edge, level));
+            }
+        }
+
+        if level >= depth { continue; }
+
+        if let Ok(edges) = store.find_edges_for_node(node_id) {
+            for edge in &edges {
+                if edge.edge_type != crate::models::EdgeType::Foreshadows
+                    && edge.edge_type != crate::models::EdgeType::LeadsTo {
+                    continue;
+                }
+
+                let next_id = if edge.source_id == node_id {
+                    if direction == "inbound" { continue; }
+                    edge.target_id
+                } else {
+                    if direction == "outbound" { continue; }
+                    edge.source_id
+                };
+
+                if visited.insert(next_id) {
+                    queue.push_back((next_id, level + 1, edge.edge_type.as_str().to_string()));
+                }
+            }
+        }
+    }
+
+    if path.is_empty() {
+        let cn = crate::models::NodeLabel::from_str(start.label.as_str())
+            .map(|l| l.cn_name()).unwrap_or("未知");
+        ToolResult::text(format!("🔗 \"{}\" [{}] 未发现 FORESHADOWS/LEADS_TO 关联", params.start_name, cn))
+    } else {
+        let mut lines = format!("🔗 情节线追踪 — \"{}\" (深度 {}):\n\n", params.start_name, depth);
+        let scn = crate::models::NodeLabel::from_str(start.label.as_str())
+            .map(|l| l.cn_name()).unwrap_or("未知");
+        lines.push_str(&format!("  🎯 {} [{}]\n", start.name, scn));
+        for (name, label, edge_type, lvl) in &path {
+            let indent = "  ".repeat(*lvl);
+            lines.push_str(&format!("  {}--[{}]--> {} [{}] (深度 {})\n", indent, edge_type, name, label, lvl));
+        }
+        ToolResult::text(lines)
+    }
+}
+
+/// 灵活查询知识图谱
+fn handle_query_novel(store: &Store, args: serde_json::Value) -> ToolResult {
+    let params: QueryNovelArgs = match serde_json::from_value(args) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::error(format!("参数解析失败: {}", e)),
+    };
+    if let Err(e) = ensure_project(store, &params.project) { return e; }
+
+    let limit = params.limit.unwrap_or(50).min(200);
+
+    // 如果有 edge_type 参数 → 做关联查询
+    if let Some(et_str) = params.edge_type.as_deref() {
+        let edge_type = match crate::models::EdgeType::from_str(et_str) {
+            Some(t) => t,
+            None => return ToolResult::error(format!("未知边类型: {}", et_str)),
+        };
+        let edge_dir = params.edge_direction.as_deref().unwrap_or("outbound");
+
+        let source_label = params.label.as_ref()
+            .and_then(|l| crate::models::NodeLabel::from_str(l));
+        let name_filter = params.name_pattern.as_deref();
+
+        let mut results = Vec::new();
+        if let Ok(edges) = store.find_edges_by_type(&params.project, edge_type.clone()) {
+            for edge in &edges {
+                if results.len() >= limit { break; }
+                let (from_id, to_id) = match edge_dir {
+                    "inbound" => (edge.target_id, edge.source_id),
+                    _ => (edge.source_id, edge.target_id),
+                };
+                if let (Ok(Some(from)), Ok(Some(to))) = (store.find_node_by_id(from_id), store.find_node_by_id(to_id)) {
+                    if let Some(sl) = &source_label {
+                        if from.label != *sl { continue; }
+                    }
+                    if let Some(np) = name_filter {
+                        if !from.name.contains(np) { continue; }
+                    }
+                    let from_cn = crate::models::NodeLabel::from_str(from.label.as_str())
+                        .map(|l| l.cn_name()).unwrap_or("未知");
+                    let to_cn = crate::models::NodeLabel::from_str(to.label.as_str())
+                        .map(|l| l.cn_name()).unwrap_or("未知");
+                    results.push(format!("  {} [{}] --[{}]--> {} [{}]",
+                        from.name, from_cn, edge_type.as_str(), to.name, to_cn));
+                }
+            }
+        }
+
+        if results.is_empty() {
+            return ToolResult::text("未找到匹配的关联关系".to_string());
+        }
+        let mut lines = format!("🔗 查询结果 ({} 条):\n", results.len());
+        for r in &results { lines.push_str(&format!("{}\n", r)); }
+        return ToolResult::text(lines);
+    }
+
+    // 无 edge_type → 直接查节点
+    let nodes_result = if let Some(label_str) = params.label.as_deref() {
+        match crate::models::NodeLabel::from_str(label_str) {
+            Some(label) => store.find_nodes_by_label(&params.project, label),
+            None => return ToolResult::error(format!("未知标签: {}", label_str)),
+        }
+    } else if params.name_pattern.is_some() {
+        store.find_nodes_by_name(&params.project, params.name_pattern.as_deref().unwrap_or(""))
+    } else {
+        // 默认：列出所有标签类型的节点
+        let mut all = Vec::new();
+        let labels = [
+            crate::models::NodeLabel::Character,
+            crate::models::NodeLabel::Location,
+            crate::models::NodeLabel::Scene,
+            crate::models::NodeLabel::Chapter,
+            crate::models::NodeLabel::Plotline,
+            crate::models::NodeLabel::Timeline,
+            crate::models::NodeLabel::Item,
+            crate::models::NodeLabel::Note,
+        ];
+        for label in &labels {
+            if let Ok(nodes) = store.find_nodes_by_label(&params.project, label.clone()) {
+                all.extend(nodes);
+            }
+        }
+        Ok(all)
+    };
+
+    let mut nodes = match nodes_result {
+        Ok(n) => n,
+        Err(e) => return ToolResult::error(format!("查询失败: {}", e)),
+    };
+
+    // 属性过滤
+    if let Some(pq) = params.property_query.as_ref() {
+        if let Some(obj) = pq.as_object() {
+            nodes.retain(|n| {
+                for (k, v) in obj {
+                    let nv = n.properties.get_str(k).unwrap_or("");
+                    let target = v.as_str().unwrap_or("");
+                    if nv != target { return false; }
+                }
+                true
+            });
+        }
+    }
+
+    // 名字二次过滤
+    if params.label.is_none() {
+        if let Some(np) = params.name_pattern.as_deref() {
+            let lower = np.to_lowercase();
+            nodes.retain(|n| n.name.to_lowercase().contains(&lower));
+        }
+    }
+
+    nodes.truncate(limit);
+
+    if nodes.is_empty() {
+        return ToolResult::text("未找到匹配的节点".to_string());
+    }
+
+    let mut lines = format!("🔍 查询结果 — 找到 {} 个节点:\n\n", nodes.len());
+    for n in &nodes {
+        let cn = crate::models::NodeLabel::from_str(n.label.as_str())
+            .map(|l| l.cn_name()).unwrap_or("未知");
+        lines.push_str(&format!("  [{}] {} (ID: {})\n", cn, n.name, n.id));
+
+        if let Some(pq) = params.property_query.as_ref() {
+            if let Some(obj) = pq.as_object() {
+                for (k, _) in obj {
+                    if let Some(v) = n.properties.get_str(k) {
+                        lines.push_str(&format!("    {}: {}\n", k, v));
+                    }
+                }
+            }
+        }
+    }
+
+    ToolResult::text(lines)
+}
+
+/// 管理配置
+fn handle_manage_config(store: &Store, args: serde_json::Value) -> ToolResult {
+    let params: ManageConfigArgs = match serde_json::from_value(args) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::error(format!("参数解析失败: {}", e)),
+    };
+    if let Err(e) = ensure_project(store, &params.project) { return e; }
+
+    match params.action.as_str() {
+        "get" => {
+            let key = match params.key {
+                Some(k) => k,
+                None => return ToolResult::error("get 操作需要 key 参数".to_string()),
+            };
+            match store.get_config(&params.project, &key) {
+                Ok(Some(v)) => ToolResult::text(format!("{} = {}", key, v)),
+                Ok(None) => ToolResult::text(format!("配置 {} 未设置", key)),
+                Err(e) => ToolResult::error(format!("查询失败: {}", e)),
+            }
+        }
+        "set" => {
+            let key = match params.key {
+                Some(k) => k,
+                None => return ToolResult::error("set 操作需要 key 参数".to_string()),
+            };
+            let value = match params.value {
+                Some(v) => v,
+                None => return ToolResult::error("set 操作需要 value 参数".to_string()),
+            };
+            match store.set_config(&params.project, &key, &value) {
+                Ok(_) => ToolResult::text(format!("✅ 配置已设置: {} = {}", key, value)),
+                Err(e) => ToolResult::error(format!("设置失败: {}", e)),
+            }
+        }
+        "list" => {
+            match store.list_configs(&params.project) {
+                Ok(configs) => {
+                    if configs.is_empty() {
+                        ToolResult::text("暂无配置项".to_string())
+                    } else {
+                        let mut lines = format!("📋 配置列表 (项目: {}):\n", params.project);
+                        for c in &configs {
+                            let ts = c.updated_at.as_str().get(..19).unwrap_or("--");
+                            lines.push_str(&format!("  {} = {} (更新于 {})\n", c.key, c.value, ts));
+                        }
+                        ToolResult::text(lines)
+                    }
+                }
+                Err(e) => ToolResult::error(format!("查询失败: {}", e)),
+            }
+        }
+        "delete" => {
+            let key = match params.key {
+                Some(k) => k,
+                None => return ToolResult::error("delete 操作需要 key 参数".to_string()),
+            };
+            match store.delete_config(&params.project, &key) {
+                Ok(true) => ToolResult::text(format!("✅ 配置已删除: {}", key)),
+                Ok(false) => ToolResult::text(format!("配置 {} 不存在", key)),
+                Err(e) => ToolResult::error(format!("删除失败: {}", e)),
+            }
+        }
+        _ => ToolResult::error(format!("未知操作: {}（可用: get/set/list/delete）", params.action)),
+    }
 }

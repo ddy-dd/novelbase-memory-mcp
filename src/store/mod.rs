@@ -6,6 +6,9 @@ mod edge;
 pub mod file_hashes;
 pub mod traces;
 pub mod vectors;
+pub mod config;
+pub mod overview;
+pub mod writing;
 
 //Store错误枚举
 #[derive(Error, Debug)]

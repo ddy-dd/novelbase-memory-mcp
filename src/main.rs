@@ -453,18 +453,37 @@ fn init_project(name: &str, path: Option<&str>) -> anyhow::Result<()> {
 
 /// 处理配置
 fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> {
+    let store = store_ok(Store::open(DB_PATH))?;
+    let project = "default";
+
     match action {
         Some(ConfigAction::List) => {
-            println!("配置列表（暂未实现）");
+            let configs = store_ok(store.list_configs(project))?;
+            if configs.is_empty() {
+                println!("暂无配置项");
+            } else {
+                println!("📋 配置列表:");
+                for c in &configs {
+                    println!("  {} = {} (更新于 {})", c.key, c.value, c.updated_at.get(..19).unwrap_or("--"));
+                }
+            }
         }
         Some(ConfigAction::Get { key }) => {
-            println!("获取配置: {}（暂未实现）", key);
+            match store.get_config(project, &key)? {
+                Some(value) => println!("{} = {}", key, value),
+                None => println!("配置 {} 未设置", key),
+            }
         }
         Some(ConfigAction::Set { key, value }) => {
-            println!("设置配置: {} = {}（暂未实现）", key, value);
+            store_ok(store.set_config(project, &key, &value))?;
+            println!("✅ 配置已设置: {} = {}", key, value);
         }
         None => {
-            println!("运行 `novelbase-memory-mcp config --help` 查看配置用法");
+            println!("配置系统已就绪");
+            println!("用法:");
+            println!("  novelbase-memory-mcp config list            列出所有配置");
+            println!("  novelbase-memory-mcp config get <key>      获取配置");
+            println!("  novelbase-memory-mcp config set <key> <value>  设置配置");
         }
     }
     Ok(())
