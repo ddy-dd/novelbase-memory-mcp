@@ -67,6 +67,11 @@ CREATE TABLE IF NOT EXISTS traces (
 );
 CREATE INDEX IF NOT EXISTS idx_traces_project ON traces(project, started_at);
 
+-- 伏笔状态表达式索引（json_extract 无法直接索引，用表达式索引加速）
+-- 覆盖 tools.rs/overview.rs/writing.rs 中 6 处 foreshadow_status 查询
+CREATE INDEX IF NOT EXISTS idx_nodes_fs_status
+    ON nodes(label, json_extract(properties, '$.foreshadow_status'));
+
 -- 配置表（项目级别的键值存储）
 CREATE TABLE IF NOT EXISTS config (
     project TEXT NOT NULL,

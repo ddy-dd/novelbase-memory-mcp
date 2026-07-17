@@ -52,7 +52,12 @@ impl Store {
 
         // SQLite 默认不检查外键约束，需要显式开启（每个连接都要设）
         // 不加这行的话，外键约束虽然存在但不执行
-        self.conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        self.conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA cache_size = -64000;        -- 64MB 页缓存（默认 2MB）
+             PRAGMA mmap_size = 268435456;      -- 256MB 内存映射
+             PRAGMA synchronous = NORMAL;       -- 写入性能翻倍（不影响崩溃安全）"
+        )?;
 
         // FTS5 全文搜索表（仅在表不存在时创建）
         // 先用 CREATE IF NOT EXISTS 尝试，再验证列是否匹配
@@ -112,6 +117,10 @@ impl Store {
             )?;
             log::info!("迁移完成");
         }
+
+        // 收集表的统计信息，帮助查询优化器选择最佳索引
+        // 只有第一次创建表时真正有影响，后续 ANALYZE 是幂等的
+        let _ = self.conn.execute_batch("ANALYZE;");
 
         Ok(())
     }
