@@ -8,8 +8,8 @@
 //! - Entry API — `or_insert_with` 优雅处理插入/更新
 //! - 迭代器 + 闭包 — `.values()`, `.filter()`, `.collect()`
 
-use std::collections::HashMap;
 use crate::models::{Edge, Node, NodeLabel};
+use std::collections::HashMap;
 
 /// 内存图缓冲区
 ///
@@ -75,9 +75,7 @@ impl GraphBuffer {
 
     /// 按标签查找节点（返回引用列表）
     pub fn find_by_label(&self, label: NodeLabel) -> Vec<&Node> {
-        self.nodes.values()
-            .filter(|n| n.label == label)
-            .collect()
+        self.nodes.values().filter(|n| n.label == label).collect()
     }
 
     /// 插入边（有去重）
@@ -87,8 +85,17 @@ impl GraphBuffer {
     ///    key_ext 从 properties.dedup_key 获取，支持同节点间多类型关系
     ///    对应 C 版的 cbm_gbuf_insert_edge 去重逻辑
     pub fn insert_edge(&mut self, mut edge: Edge) -> i64 {
-        let key_ext = edge.properties.get_str("dedup_key").unwrap_or("").to_string();
-        let key = (edge.source_id, edge.target_id, edge.edge_type.as_str().to_string(), key_ext);
+        let key_ext = edge
+            .properties
+            .get_str("dedup_key")
+            .unwrap_or("")
+            .to_string();
+        let key = (
+            edge.source_id,
+            edge.target_id,
+            edge.edge_type.as_str().to_string(),
+            key_ext,
+        );
         if let Some(&existing_id) = self.edge_by_key.get(&key) {
             return existing_id;
         }
@@ -98,6 +105,11 @@ impl GraphBuffer {
         self.edge_by_key.insert(key, id);
         self.edges.insert(id, edge);
         id
+    }
+
+    /// 遍历所有节点（向量化阶段使用）。
+    pub fn iter_nodes(&self) -> impl Iterator<Item = &Node> {
+        self.nodes.values()
     }
 
     /// 获取节点数量
@@ -115,7 +127,10 @@ impl GraphBuffer {
     /// 💡 对应 C 版的 cbm_gbuf_dump_to_sqlite
     ///    先 upsert 所有 node，把 GraphBuffer 里的临时 ID 换成 SQLite 的真实 ID
     ///    再 insert edge（此时 source_id / target_id 才指向正确的节点）
-    pub fn dump_to_store(&mut self, store: &crate::store::Store) -> Result<(), crate::store::StoreError> {
+    pub fn dump_to_store(
+        &mut self,
+        store: &crate::store::Store,
+    ) -> Result<(), crate::store::StoreError> {
         // 1. 先写所有节点，记录 GraphBuffer ID → SQLite ID 的映射
         let mut id_map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
         for node in self.nodes.values_mut() {
@@ -141,9 +156,14 @@ impl GraphBuffer {
     /// 删除节点及其关联的所有边
     pub fn delete_node(&mut self, id: i64) -> bool {
         // 先删关联边
-        self.edges.retain(|_, e| e.source_id != id && e.target_id != id);
+        self.edges
+            .retain(|_, e| e.source_id != id && e.target_id != id);
         self.edge_by_key.retain(|_, &mut eid| {
-            if self.edges.contains_key(&eid) { true } else { false }
+            if self.edges.contains_key(&eid) {
+                true
+            } else {
+                false
+            }
         });
         // 删节点
         if let Some(node) = self.nodes.remove(&id) {
@@ -157,8 +177,17 @@ impl GraphBuffer {
     /// 删除边
     pub fn delete_edge(&mut self, id: i64) -> bool {
         if let Some(edge) = self.edges.remove(&id) {
-            let key_ext = edge.properties.get_str("dedup_key").unwrap_or("").to_string();
-            let key = (edge.source_id, edge.target_id, edge.edge_type.as_str().to_string(), key_ext);
+            let key_ext = edge
+                .properties
+                .get_str("dedup_key")
+                .unwrap_or("")
+                .to_string();
+            let key = (
+                edge.source_id,
+                edge.target_id,
+                edge.edge_type.as_str().to_string(),
+                key_ext,
+            );
             self.edge_by_key.remove(&key);
             true
         } else {
@@ -169,7 +198,9 @@ impl GraphBuffer {
     /// 删除某个文件关联的所有数据和该文件节点（级联删除）
     pub fn delete_by_file(&mut self, file_id: i64) {
         // 找出所有连到这个文件的边
-        let edge_ids: Vec<i64> = self.edges.values()
+        let edge_ids: Vec<i64> = self
+            .edges
+            .values()
             .filter(|e| e.source_id == file_id || e.target_id == file_id)
             .map(|e| e.id)
             .collect();
@@ -199,8 +230,17 @@ impl GraphBuffer {
         }
         for (_, edge) in src.edges {
             // 用组合键去重（含 key_ext）
-            let key_ext = edge.properties.get_str("dedup_key").unwrap_or("").to_string();
-            let key = (edge.source_id, edge.target_id, edge.edge_type.as_str().to_string(), key_ext);
+            let key_ext = edge
+                .properties
+                .get_str("dedup_key")
+                .unwrap_or("")
+                .to_string();
+            let key = (
+                edge.source_id,
+                edge.target_id,
+                edge.edge_type.as_str().to_string(),
+                key_ext,
+            );
             if !self.edge_by_key.contains_key(&key) {
                 let new_id = self.next_id;
                 self.next_id += 1;
@@ -216,7 +256,7 @@ impl GraphBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{Edge, EdgeType, NodeLabel, Node};
+    use crate::models::{Edge, EdgeType, Node, NodeLabel};
 
     #[test]
     fn test_graph_buffer_new() {
@@ -242,7 +282,12 @@ mod tests {
         let mut gb = GraphBuffer::new("test");
 
         let id1 = gb.upsert_node(Node::new("test", NodeLabel::Character, "张三", "test.张三"));
-        let id2 = gb.upsert_node(Node::new("test", NodeLabel::Character, "张三（改）", "test.张三"));
+        let id2 = gb.upsert_node(Node::new(
+            "test",
+            NodeLabel::Character,
+            "张三（改）",
+            "test.张三",
+        ));
 
         // 同一个 qualified_name → 返回同一个 id
         assert_eq!(id1, id2);
@@ -285,10 +330,10 @@ mod tests {
         let n2 = gb.upsert_node(Node::new("test", NodeLabel::Character, "B", "test.B"));
         gb.insert_edge(Edge::new("test", n1, n2, EdgeType::Knows));
 
-        assert!(gb.delete_node(n1));         // 删除 A
+        assert!(gb.delete_node(n1)); // 删除 A
         assert!(gb.find_by_qn("test.A").is_none()); // A 不存在
-        assert_eq!(gb.node_count(), 1);      // 只有 B
-        assert_eq!(gb.edge_count(), 0);      // 关联边也被删了
+        assert_eq!(gb.node_count(), 1); // 只有 B
+        assert_eq!(gb.edge_count(), 0); // 关联边也被删了
     }
 
     #[test]
@@ -300,8 +345,8 @@ mod tests {
         gb.insert_edge(Edge::new("test", char1, file1, EdgeType::AppearsIn));
 
         gb.delete_by_file(file1);
-        assert_eq!(gb.node_count(), 2);      // file2 + char1
-        assert_eq!(gb.edge_count(), 0);      // 边被级联删了
+        assert_eq!(gb.node_count(), 2); // file2 + char1
+        assert_eq!(gb.edge_count(), 0); // 边被级联删了
         assert!(gb.find_by_qn("test.ch1.md").is_none()); // file1 gone
     }
 
@@ -316,6 +361,6 @@ mod tests {
         src.upsert_node(Node::new("test", NodeLabel::Character, "A", "test.A")); // 冲突
 
         dst.merge(src);
-        assert_eq!(dst.node_count(), 3);     // A, B, C
+        assert_eq!(dst.node_count(), 3); // A, B, C
     }
 }

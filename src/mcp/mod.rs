@@ -9,10 +9,12 @@
 mod protocol;
 mod tools;
 
+use crate::store::Store;
+use crate::vector::SemanticSearch;
 use protocol::{JsonRpcRequest, JsonRpcResponse};
 use serde_json::json;
 use std::io::{BufRead, BufReader, Write};
-use crate::store::Store;
+use std::sync::Arc;
 
 // ============================================================
 // MCP 服务器
@@ -28,12 +30,13 @@ use crate::store::Store;
 /// 5. 回到步骤 1
 pub struct Server {
     store: Store,
+    semantic: Arc<SemanticSearch>,
 }
 
 impl Server {
     /// 创建 MCP 服务器实例
-    pub fn new(store: Store) -> Self {
-        Self { store }
+    pub fn new(store: Store, semantic: Arc<SemanticSearch>) -> Self {
+        Self { store, semantic }
     }
 
     /// 启动事件循环（从 stdin 读取，写回 stdout）
@@ -86,7 +89,9 @@ impl Server {
         let req: JsonRpcRequest = match serde_json::from_str(line) {
             Ok(r) => r,
             Err(e) => {
-                return Some(JsonRpcResponse::error(None, -32700, format!("Parse error: {}", e)).to_json());
+                return Some(
+                    JsonRpcResponse::error(None, -32700, format!("Parse error: {}", e)).to_json(),
+                );
             }
         };
 
@@ -118,13 +123,16 @@ impl Server {
             "ping" => json!({}),
             // 列出所有工具
             "tools/list" => {
-                let tools: Vec<serde_json::Value> = tools::all_tools().iter().map(|t| {
-                    json!({
-                        "name": t.name,
-                        "description": t.description,
-                        "inputSchema": t.input_schema
+                let tools: Vec<serde_json::Value> = tools::all_tools()
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "name": t.name,
+                            "description": t.description,
+                            "inputSchema": t.input_schema
+                        })
                     })
-                }).collect();
+                    .collect();
                 json!({ "tools": tools })
             }
             // 调用某个工具
@@ -133,12 +141,16 @@ impl Server {
                 let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let tool_args = params.get("arguments").cloned().unwrap_or(json!({}));
 
-                let result = tools::dispatch_tool(&self.store, tool_name, tool_args);
+                let result =
+                    tools::dispatch_tool(&self.store, &self.semantic, tool_name, tool_args);
                 json!(result)
             }
             // 未知方法
             _ => {
-                return Some(JsonRpcResponse::error(id, -32601, format!("Method not found: {}", req.method)).to_json());
+                return Some(
+                    JsonRpcResponse::error(id, -32601, format!("Method not found: {}", req.method))
+                        .to_json(),
+                );
             }
         };
 
@@ -146,5 +158,3 @@ impl Server {
         Some(JsonRpcResponse::success(id, result).to_json())
     }
 }
-
-

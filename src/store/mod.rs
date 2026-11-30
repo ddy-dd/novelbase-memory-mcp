@@ -1,13 +1,12 @@
 use rusqlite::Connection;
 use std::path::Path;
 use thiserror::Error;
-mod node;
+pub mod config;
 mod edge;
 pub mod file_hashes;
-pub mod traces;
-pub mod vectors;
-pub mod config;
+mod node;
 pub mod overview;
+pub mod traces;
 pub mod writing;
 
 //Store错误枚举
@@ -56,7 +55,7 @@ impl Store {
             "PRAGMA foreign_keys = ON;
              PRAGMA cache_size = -64000;        -- 64MB 页缓存（默认 2MB）
              PRAGMA mmap_size = 268435456;      -- 256MB 内存映射
-             PRAGMA synchronous = NORMAL;       -- 写入性能翻倍（不影响崩溃安全）"
+             PRAGMA synchronous = NORMAL;       -- 写入性能翻倍（不影响崩溃安全）",
         )?;
 
         // FTS5 全文搜索表（仅在表不存在时创建）
@@ -66,12 +65,12 @@ impl Store {
             "CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
                  name, qualified_name, label, file_path, project,
                  tokenize='unicode61 remove_diacritics 2'
-             );"
+             );",
         )?;
         // 检查旧表字段是否齐全（尝试插入 label 列，成功则匹配）
         let schema_ok = self.conn.execute_batch(
             "INSERT INTO nodes_fts(rowid, name, qualified_name, label, file_path, project)
-             VALUES (-1, '','','','',''); DELETE FROM nodes_fts WHERE rowid = -1;"
+             VALUES (-1, '','','','',''); DELETE FROM nodes_fts WHERE rowid = -1;",
         );
         if schema_ok.is_err() {
             // 旧表缺列 → 重建
@@ -80,7 +79,7 @@ impl Store {
                  CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
                      name, qualified_name, label, file_path, project,
                      tokenize='unicode61 remove_diacritics 2'
-                 );"
+                 );",
             )?;
         }
         // 从已有节点重建搜索索引（幂等操作）
@@ -89,12 +88,14 @@ impl Store {
              SELECT id, name, qualified_name, label, file_path, project FROM nodes;"
         );
 
-        // 向量搜索：注册余弦函数 + 创建向量表
-        let _ = vectors::register_cosine_function(&self.conn);
-        let _ = vectors::create_vector_tables(&self.conn);
+        // 向量已迁移到 Milvus（见 src/vector/），SQLite 只保留图结构和原文溯源。
+        // 旧数据库里的 node_vectors / token_vectors 表不再使用，保留它们不会影响运行。
 
         // 迁移：如果 edges 表缺少 key_ext 列（旧 schema），加列 + 重建唯一约束
-        let has_key_ext = self.conn.prepare("SELECT key_ext FROM edges WHERE 0").is_ok();
+        let has_key_ext = self
+            .conn
+            .prepare("SELECT key_ext FROM edges WHERE 0")
+            .is_ok();
         if !has_key_ext {
             log::info!("检测到旧版 edges 表，迁移 key_ext 列...");
             // 先把旧数据搬到临时表
@@ -113,7 +114,7 @@ impl Store {
                  );
                  INSERT INTO edges (id, project, source_id, target_id, type, properties, key_ext)
                      SELECT id, project, source_id, target_id, type, properties, '' FROM edges_old;
-                 DROP TABLE edges_old;"
+                 DROP TABLE edges_old;",
             )?;
             log::info!("迁移完成");
         }
@@ -127,7 +128,9 @@ impl Store {
 
     /// 列出所有项目名
     pub fn list_projects(&self) -> Result<Vec<String>, StoreError> {
-        let mut stmt = self.conn.prepare("SELECT name FROM projects ORDER BY name")?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name FROM projects ORDER BY name")?;
         let rows = stmt.query_map([], |row| row.get(0))?;
         let mut projects = Vec::new();
         for row in rows {
@@ -147,7 +150,6 @@ impl Store {
         )?;
         Ok(())
     }
-
 }
 
 #[cfg(test)]

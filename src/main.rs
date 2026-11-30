@@ -28,6 +28,7 @@ mod models;
 mod pipeline;
 pub mod store;
 mod ui;
+mod vector;
 mod watcher;
 // ============================================================
 // 导入
@@ -57,7 +58,41 @@ fn store_ok<T>(r: Result<T, store::StoreError>) -> anyhow::Result<T> {
     r.map_err(|e| anyhow::anyhow!("{:#}", e))
 }
 
+/// 读取项目根目录的 `.env`（不存在则忽略）。
+///
+/// 只支持最简单的 `KEY=VALUE` 行、`#` 注释和成对引号；已存在的环境变量优先，
+/// 这样命令行/CI 可以覆盖 `.env`。不引入额外依赖。
+fn load_dotenv() {
+    let Ok(content) = std::fs::read_to_string(".env") else {
+        return;
+    };
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() || std::env::var_os(key).is_some() {
+            continue;
+        }
+        let mut value = value.trim().to_string();
+        if value.len() >= 2
+            && ((value.starts_with('"') && value.ends_with('"'))
+                || (value.starts_with('\'') && value.ends_with('\'')))
+        {
+            value = value[1..value.len() - 1].to_string();
+        }
+        std::env::set_var(key, value);
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    // 读取项目根目录的 .env（不存在则忽略）；API Key / URL 可以写在 .env 里。
+    load_dotenv();
+
     // 初始化日志（从 RUST_LOG 环境变量读取日志级别）
     // 用法: `RUST_LOG=info cargo run -- server`
     env_logger::init();
@@ -72,7 +107,11 @@ fn main() -> anyhow::Result<()> {
     // 编译器会检查是否穷举了所有变体
     match cli.command {
         Commands::Server => run_server(),
-        Commands::Ui { port, project, watch } => {
+        Commands::Ui {
+            port,
+            project,
+            watch,
+        } => {
             if watch {
                 run_ui_with_watch(port, project.as_deref())
             } else {
@@ -82,6 +121,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Cli(cmd) => run_cli_command(cmd),
         Commands::Init { name, path } => init_project(&name, path.as_deref()),
         Commands::Config { action } => handle_config(action),
+        Commands::MilvusStatus => milvus_status(),
     }
 }
 
@@ -97,7 +137,8 @@ fn main() -> anyhow::Result<()> {
 fn run_server() -> anyhow::Result<()> {
     info!("MCP 服务器模式");
     let store = store_ok(Store::open(DB_PATH))?;
-    let server = mcp::Server::new(store);
+    let semantic = std::sync::Arc::new(vector::SemanticSearch::from_env());
+    let server = mcp::Server::new(store, semantic);
     server.run()?;
     Ok(())
 }
@@ -106,7 +147,8 @@ fn run_server() -> anyhow::Result<()> {
 fn run_ui(port: u16, _project: Option<&str>) -> anyhow::Result<()> {
     info!("Web UI 模式 (端口 {})", port);
     let rt = tokio::runtime::Runtime::new()?;
-    let server = ui::UIServer::new(DB_PATH);
+    let semantic = std::sync::Arc::new(vector::SemanticSearch::from_env());
+    let server = ui::UIServer::new(DB_PATH, semantic);
     rt.block_on(server.run(port))?;
     Ok(())
 }
@@ -129,6 +171,8 @@ fn run_ui_with_watch(port: u16, project: Option<&str>) -> anyhow::Result<()> {
     let cancel_watcher = cancel.clone();
     let project_watch = project_name.clone();
     let db_watch = db_path.clone();
+    let semantic = std::sync::Arc::new(vector::SemanticSearch::from_env());
+    let semantic_watch = semantic.clone();
 
     std::thread::spawn(move || {
         let callback = move |_filename: &str| {
@@ -149,14 +193,18 @@ fn run_ui_with_watch(port: u16, project: Option<&str>) -> anyhow::Result<()> {
             let start = std::time::Instant::now();
             let (files_scanned, changed_qns) = {
                 let mut ctx = pipeline::context::Context::new(
-                    &project_watch, &repo_path_str, &store, &mut graph, &cancelled, "original",
+                    &project_watch,
+                    &repo_path_str,
+                    &store,
+                    &mut graph,
+                    &cancelled,
+                    "original",
                 );
                 ctx.is_incremental = true; // 增量模式：只处理有变化的文件
 
                 let pipeline = pipeline::Pipeline::new(vec![
                     Box::new(pipeline::passes::discover::DiscoverPass),
                     Box::new(pipeline::passes::parse_chapter::ParseChapterPass),
-                    Box::new(pipeline::passes::embed::EmbeddingPass),
                 ]);
                 let _ = pipeline.run(&mut ctx);
                 (ctx.files_scanned, ctx.changed_file_qns.clone())
@@ -172,7 +220,35 @@ fn run_ui_with_watch(port: u16, project: Option<&str>) -> anyhow::Result<()> {
                     }
                 }
             }
-            let _ = graph.dump_to_store(&store);
+            if let Err(e) = graph.dump_to_store(&store) {
+                eprintln!("  ⚠️ 写入 SQLite 失败: {e}");
+                return;
+            }
+
+            // 把本次变更节点的向量同步到 Milvus（复用已加载的模型）
+            match semantic_watch.services() {
+                Ok(services) => {
+                    match vector::sync_graph_with_services(
+                        &services,
+                        &graph,
+                        &store,
+                        &project_watch,
+                        "original",
+                        false,
+                    ) {
+                        Ok(stats) => {
+                            if stats.indexed > 0 || stats.deleted > 0 {
+                                println!(
+                                    "  🧠 Milvus: {} 条向量更新，{} 条孤儿向量清理",
+                                    stats.indexed, stats.deleted
+                                );
+                            }
+                        }
+                        Err(e) => eprintln!("  ⚠️ Milvus 向量同步失败（图数据已更新）: {e:#}"),
+                    }
+                }
+                Err(e) => eprintln!("  ⚠️ Milvus 不可用（图数据已更新）: {e:#}"),
+            }
 
             // 写入索引记录（不阻塞主流程）
             let duration_ms = start.elapsed().as_millis() as i64;
@@ -200,7 +276,7 @@ fn run_ui_with_watch(port: u16, project: Option<&str>) -> anyhow::Result<()> {
 
     // 在前台运行 Web UI
     let rt = tokio::runtime::Runtime::new()?;
-    let server = ui::UIServer::new(&db_path);
+    let server = ui::UIServer::new(&db_path, semantic);
     rt.block_on(server.run(port))?;
 
     // UI 退出时停止监听
@@ -214,19 +290,45 @@ fn run_ui_with_watch(port: u16, project: Option<&str>) -> anyhow::Result<()> {
 ///    Rust 允许 enum 嵌套，C 没有这个能力
 fn run_cli_command(cmd: CliCommand) -> anyhow::Result<()> {
     match cmd {
-        CliCommand::AddCharacter { name, project, traits } => {
-            add_character(&name, project.as_deref(), traits.as_deref())
-        }
-        CliCommand::AddRelationship { character_a, character_b, relationship_type, project } => {
-            add_relationship(&character_a, &character_b, &relationship_type, project.as_deref())
-        }
+        CliCommand::AddCharacter {
+            name,
+            project,
+            traits,
+        } => add_character(&name, project.as_deref(), traits.as_deref()),
+        CliCommand::AddRelationship {
+            character_a,
+            character_b,
+            relationship_type,
+            project,
+        } => add_relationship(
+            &character_a,
+            &character_b,
+            &relationship_type,
+            project.as_deref(),
+        ),
         CliCommand::ListCharacters { project } => list_characters(project.as_deref()),
-        CliCommand::Search { query, label, project } => {
-            search_graph(query.as_deref(), label.as_deref(), project.as_deref())
-        }
-        CliCommand::Import { path, project, source } => {
-            import_file(&path, project.as_deref(), source.as_deref())
-        }
+        CliCommand::Search {
+            query,
+            label,
+            project,
+            semantic,
+            source,
+            limit,
+        } => search_graph(
+            query.as_deref(),
+            label.as_deref(),
+            project.as_deref(),
+            semantic,
+            source.as_deref(),
+            limit,
+        ),
+        CliCommand::Import {
+            path,
+            project,
+            source,
+            no_embed,
+        } => import_file(&path, project.as_deref(), source.as_deref(), no_embed),
+        CliCommand::Vectorize { project, rebuild } => vectorize(project.as_deref(), rebuild),
     }
 }
 
@@ -239,7 +341,12 @@ fn add_character(name: &str, project: Option<&str>, traits: Option<&str>) -> any
     let project = project.unwrap_or("default");
     let store = store_ok(Store::open(DB_PATH))?;
 
-    let mut node = Node::new(project, NodeLabel::Character, name, &format!("{}.{}", project, name));
+    let mut node = Node::new(
+        project,
+        NodeLabel::Character,
+        name,
+        &format!("{}.{}", project, name),
+    );
     if let Some(t) = traits {
         node.properties.insert("traits", t);
     }
@@ -272,7 +379,13 @@ fn add_relationship(
 
     let edge = Edge::new(project, a.id, b.id, edge_type.clone());
     let id = store_ok(store.insert_edge(&edge))?;
-    println!("✅ 关系已添加 (ID: {}) — {} --[{}]--> {}", id, character_a, edge_type.as_str(), character_b);
+    println!(
+        "✅ 关系已添加 (ID: {}) — {} --[{}]--> {}",
+        id,
+        character_a,
+        edge_type.as_str(),
+        character_b
+    );
     Ok(())
 }
 
@@ -298,9 +411,67 @@ fn list_characters(project: Option<&str>) -> anyhow::Result<()> {
 /// 两个都提供 = 搜名字 + 过滤标签
 /// 只提供 query = 搜所有类型节点
 /// 只提供 --label = 列出该类型所有节点
-fn search_graph(query: Option<&str>, label: Option<&str>, project: Option<&str>) -> anyhow::Result<()> {
+fn search_graph(
+    query: Option<&str>,
+    label: Option<&str>,
+    project: Option<&str>,
+    semantic: bool,
+    source: Option<&str>,
+    limit: usize,
+) -> anyhow::Result<()> {
     let project = project.unwrap_or("default");
     let store = store_ok(Store::open(DB_PATH))?;
+
+    if semantic {
+        let query = query.ok_or_else(|| anyhow::anyhow!("--semantic 需要提供查询文本"))?;
+        let label = match label {
+            Some(label) => Some(
+                vector::text::canonical_label(label)
+                    .ok_or_else(|| anyhow::anyhow!("未知标签: {label}"))?,
+            ),
+            None => None,
+        };
+        let search = vector::SemanticSearch::from_env();
+        let hits = search
+            .search(
+                project,
+                query,
+                label.as_deref(),
+                source,
+                limit.clamp(1, 100),
+            )
+            .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+
+        if hits.is_empty() {
+            println!("没有找到语义相近的节点");
+            return Ok(());
+        }
+
+        println!("🔎 语义检索（Milvus）「{query}」: {} 个结果", hits.len());
+        for hit in &hits {
+            let detail = store_ok(store.find_node_by_id(hit.node_id))?
+                .and_then(|node| {
+                    node.properties
+                        .get_str("identity")
+                        .or_else(|| node.properties.get_str("description"))
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            println!(
+                "  - [{}] {}  相似度 {:.4}  (ID: {}){}",
+                hit.label,
+                hit.name,
+                hit.score,
+                hit.node_id,
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {detail}")
+                },
+            );
+        }
+        return Ok(());
+    }
 
     let nodes = if let Some(q) = query {
         // 有关键词 → 优先用 FTS5 全文搜索（相关度排序，支持中文）
@@ -325,9 +496,7 @@ fn search_graph(query: Option<&str>, label: Option<&str>, project: Option<&str>)
     } else if let Some(label_str) = label {
         // 没关键词但指定了 label → 列出该类型所有节点
         match NodeLabel::from_str(label_str) {
-            Some(node_label) => {
-                store_ok(store.find_nodes_by_label(project, node_label))?
-            }
+            Some(node_label) => store_ok(store.find_nodes_by_label(project, node_label))?,
             None => {
                 println!("未知标签: {}", label_str);
                 return Ok(());
@@ -345,7 +514,8 @@ fn search_graph(query: Option<&str>, label: Option<&str>, project: Option<&str>)
 
     println!("📋 找到 {} 个节点:", nodes.len());
     for n in &nodes {
-        println!("  - [{}] {} (ID: {}, 文件: {})",
+        println!(
+            "  - [{}] {} (ID: {}, 文件: {})",
             n.label.cn_name(),
             n.name,
             n.id,
@@ -358,7 +528,12 @@ fn search_graph(query: Option<&str>, label: Option<&str>, project: Option<&str>)
 /// 导入文件/目录到知识图谱
 ///
 /// 用 pipeline 扫描 .md 文件，提取节点信息存入数据库
-fn import_file(path: &str, project: Option<&str>, source: Option<&str>) -> anyhow::Result<()> {
+fn import_file(
+    path: &str,
+    project: Option<&str>,
+    source: Option<&str>,
+    no_embed: bool,
+) -> anyhow::Result<()> {
     // 确定项目名（没指定就从目录名推断）
     let project_name = match project {
         Some(name) => name.to_string(),
@@ -402,7 +577,6 @@ fn import_file(path: &str, project: Option<&str>, source: Option<&str>) -> anyho
         let pipeline = pipeline::Pipeline::new(vec![
             Box::new(pipeline::passes::discover::DiscoverPass),
             Box::new(pipeline::passes::parse_chapter::ParseChapterPass),
-            Box::new(pipeline::passes::embed::EmbeddingPass),
         ]);
 
         pipeline.run(&mut ctx)?;
@@ -411,6 +585,33 @@ fn import_file(path: &str, project: Option<&str>, source: Option<&str>) -> anyho
 
     // 把内存中的图数据刷到 SQLite
     graph.dump_to_store(&store)?;
+
+    // 图数据落库后再写向量：此时 GraphBuffer 里的节点 ID 已经换成 SQLite 真实 ID。
+    let default_source = source.unwrap_or("original");
+    if no_embed {
+        println!("  ⏭️ 已跳过 embedding / Milvus 向量写入（--no-embed）");
+    } else {
+        match vector::sync_graph(&graph, &store, &project_name, default_source, false) {
+            Ok(stats) => {
+                println!(
+                    "  🧠 Milvus: {} 条节点向量写入，{} 条孤儿向量清理（集合 {}）",
+                    stats.indexed,
+                    stats.deleted,
+                    vector::MilvusConfig::from_env().collection,
+                );
+            }
+            Err(e) => {
+                eprintln!("  ⚠️ Milvus 向量写入失败（图数据已成功导入）: {e:#}");
+                eprintln!(
+                    "     请确认 Milvus 已启动，并设置 QWEN_API_KEY（可用 `novelbase-memory-mcp milvus-status` 检查配置）"
+                );
+                eprintln!(
+                    "     修复后可用 `novelbase-memory-mcp cli vectorize --project {}` 重试",
+                    project_name
+                );
+            }
+        }
+    }
 
     let duration_ms = start.elapsed().as_millis() as i64;
     let nodes_total = store.count_nodes(&project_name).unwrap_or(0);
@@ -426,7 +627,11 @@ fn import_file(path: &str, project: Option<&str>, source: Option<&str>) -> anyho
         files_changed: files_changed as i64,
         nodes_total,
         edges_total,
-        mode: if files_changed > 0 { "full".to_string() } else { "incremental".to_string() },
+        mode: if files_changed > 0 {
+            "full".to_string()
+        } else {
+            "incremental".to_string()
+        },
     }))?;
 
     println!(
@@ -464,16 +669,19 @@ fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> {
             } else {
                 println!("📋 配置列表:");
                 for c in &configs {
-                    println!("  {} = {} (更新于 {})", c.key, c.value, c.updated_at.get(..19).unwrap_or("--"));
+                    println!(
+                        "  {} = {} (更新于 {})",
+                        c.key,
+                        c.value,
+                        c.updated_at.get(..19).unwrap_or("--")
+                    );
                 }
             }
         }
-        Some(ConfigAction::Get { key }) => {
-            match store.get_config(project, &key)? {
-                Some(value) => println!("{} = {}", key, value),
-                None => println!("配置 {} 未设置", key),
-            }
-        }
+        Some(ConfigAction::Get { key }) => match store.get_config(project, &key)? {
+            Some(value) => println!("{} = {}", key, value),
+            None => println!("配置 {} 未设置", key),
+        },
         Some(ConfigAction::Set { key, value }) => {
             store_ok(store.set_config(project, &key, &value))?;
             println!("✅ 配置已设置: {} = {}", key, value);
@@ -486,6 +694,100 @@ fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> {
             println!("  novelbase-memory-mcp config set <key> <value>  设置配置");
         }
     }
+    Ok(())
+}
+
+/// 从 SQLite 全量重建 Milvus 向量。
+fn vectorize(project: Option<&str>, rebuild: bool) -> anyhow::Result<()> {
+    let store = store_ok(Store::open(DB_PATH))?;
+    let all_projects = store_ok(store.list_projects())?;
+
+    let projects: Vec<String> = match project {
+        Some(name) => {
+            if !all_projects.iter().any(|p| p == name) {
+                anyhow::bail!("项目不存在: {}", name);
+            }
+            vec![name.to_string()]
+        }
+        None => all_projects,
+    };
+
+    if projects.is_empty() {
+        println!("没有可向量化的项目");
+        return Ok(());
+    }
+
+    let config = vector::MilvusConfig::from_env();
+    println!("🧠 Milvus: {} / 集合 {}", config.uri, config.collection);
+    let services =
+        vector::SemanticServices::connect(config).map_err(|e| anyhow::anyhow!("{e:#}"))?;
+
+    let mut failed = false;
+    for project in &projects {
+        println!("📚 向量化项目: {}", project);
+        match vector::sync_project_with_services(&services, &store, project, rebuild) {
+            Ok(stats) => println!(
+                "  ✅ {} 条文档，{} 条向量写入，{} 条孤儿向量清理",
+                stats.documents, stats.indexed, stats.deleted
+            ),
+            Err(e) => {
+                failed = true;
+                eprintln!("  ❌ {}: {e:#}", project);
+            }
+        }
+    }
+
+    if failed {
+        anyhow::bail!("部分项目向量化失败，请查看上方错误");
+    }
+    Ok(())
+}
+
+/// 查看 Milvus 连接和集合状态。
+fn milvus_status() -> anyhow::Result<()> {
+    let config = vector::MilvusConfig::from_env();
+    let embedding = vector::EmbeddingConfig::from_env();
+    println!("🔌 Milvus URI: {}", config.uri);
+    println!("📦 Collection: {}", config.collection);
+    println!("📐 Dimension: {}", config.dim);
+    println!("🧠 Embedding: {} ({}d)", embedding.model, embedding.dim);
+    println!("🔗 Embedding URL: {}", embedding.url);
+    println!(
+        "🔑 QWEN_API_KEY: {}",
+        if embedding.is_configured() {
+            "已配置"
+        } else {
+            "未配置（请在 .env 中填写 QWEN_API_KEY / QWEN_EMBEDDING_URL）"
+        }
+    );
+
+    let milvus = vector::MilvusVectorStore::connect_readonly(config)
+        .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+    let status = milvus.status();
+    println!(
+        "✅ 连接正常 | 集合存在: {} | 已加载: {} | 向量总数: {}",
+        status.exists,
+        status.loaded,
+        status
+            .vector_count
+            .map(|count| count.to_string())
+            .unwrap_or_else(|| "-".to_string())
+    );
+
+    if !status.exists {
+        println!("  ℹ️ 集合尚未创建：执行一次导入或 `cli vectorize` 后会自动创建");
+    } else if let Ok(store) = Store::open(DB_PATH) {
+        if let Ok(projects) = store.list_projects() {
+            for project in projects {
+                match milvus.count(Some(&project)) {
+                    Ok(count) => println!("  - {}: {} 条向量", project, count),
+                    Err(e) => println!("  - {}: 查询失败 ({e:#})", project),
+                }
+            }
+        }
+    }
+
+    println!("💡 Web UI: http://localhost:9091/webui/");
     Ok(())
 }
 
@@ -524,5 +826,74 @@ mod tests {
             }
             _ => panic!("期望 Init 命令"),
         }
+    }
+
+    #[test]
+    fn test_cli_parse_semantic_search() {
+        let cli = Cli::try_parse_from([
+            "novelbase",
+            "cli",
+            "search",
+            "性格孤高的女性角色",
+            "--semantic",
+            "--project",
+            "红楼梦",
+            "--limit",
+            "5",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Cli(CliCommand::Search {
+                semantic, limit, ..
+            }) => {
+                assert!(semantic);
+                assert_eq!(limit, 5);
+            }
+            _ => panic!("期望 Search 命令"),
+        }
+    }
+
+    #[test]
+    fn test_cli_parse_import_no_embed() {
+        let cli = Cli::try_parse_from([
+            "novelbase",
+            "cli",
+            "import",
+            "./chapters",
+            "--project",
+            "红楼梦",
+            "--no-embed",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Cli(CliCommand::Import { no_embed, .. }) => assert!(no_embed),
+            _ => panic!("期望 Import 命令"),
+        }
+    }
+
+    #[test]
+    fn test_cli_parse_vectorize() {
+        let cli = Cli::try_parse_from([
+            "novelbase",
+            "cli",
+            "vectorize",
+            "--project",
+            "红楼梦",
+            "--rebuild",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Cli(CliCommand::Vectorize { project, rebuild }) => {
+                assert_eq!(project.as_deref(), Some("红楼梦"));
+                assert!(rebuild);
+            }
+            _ => panic!("期望 Vectorize 命令"),
+        }
+    }
+
+    #[test]
+    fn test_cli_parse_milvus_status() {
+        let cli = Cli::try_parse_from(["novelbase", "milvus-status"]).unwrap();
+        assert!(matches!(cli.command, Commands::MilvusStatus));
     }
 }

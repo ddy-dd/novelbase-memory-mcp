@@ -16,9 +16,10 @@ fn row_2_node(row: &rusqlite::Row) -> rusqlite::Result<Node> {
     // 💡 注意列名是 "label" 不是 "labels"——schema.sql 里定义的
     let label_str: String = row.get("label")?;
     let label = NodeLabel::from_str(&label_str).ok_or_else(|| {
-        rusqlite::Error::ToSqlConversionFailure(Box::new(
-            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("未知标签: {}", label_str))
-        ))
+        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("未知标签: {}", label_str),
+        )))
     })?;
 
     Ok(Node {
@@ -34,7 +35,7 @@ fn row_2_node(row: &rusqlite::Row) -> rusqlite::Result<Node> {
     })
 }
 
-impl super::Store{
+impl super::Store {
     //插入或更新节点
     ///
     /// 💡 冲突时的行为（C 版取经）：
@@ -81,7 +82,11 @@ impl super::Store{
     }
 
     //按qn查找节点
-    pub fn find_node_by_qn(&self, project: &str, qn: &str) -> Result<Option<Node>, super::StoreError> {
+    pub fn find_node_by_qn(
+        &self,
+        project: &str,
+        qn: &str,
+    ) -> Result<Option<Node>, super::StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, project, label, name, qualified_name, file_path, start_line, end_line, properties
                FROM nodes WHERE project = ?1 AND qualified_name = ?2",
@@ -105,7 +110,11 @@ impl super::Store{
     }
 
     //按标签查找
-    pub fn find_nodes_by_label(&self, project: &str, label: NodeLabel) -> Result<Vec<Node>, super::StoreError> {
+    pub fn find_nodes_by_label(
+        &self,
+        project: &str,
+        label: NodeLabel,
+    ) -> Result<Vec<Node>, super::StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, project, label, name, qualified_name, file_path, start_line, end_line, properties
                FROM nodes WHERE project = ?1 AND label = ?2
@@ -123,12 +132,70 @@ impl super::Store{
         Ok(nodes)
     }
 
+    /// 查找需要写入 Milvus 的节点（排除 File / Project 结构性节点）。
+    pub fn find_nodes_for_embedding(&self, project: &str) -> Result<Vec<Node>, super::StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project, label, name, qualified_name, file_path, start_line, end_line, properties
+               FROM nodes
+              WHERE project = ?1 AND label NOT IN ('File', 'Project')
+              ORDER BY id",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![project], row_2_node)?;
+        let nodes: Vec<Node> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(nodes)
+    }
+
+    /// 项目中所有应存在于 Milvus 的节点 ID。用于清理孤儿向量。
+    pub fn find_embedding_node_ids(&self, project: &str) -> Result<Vec<i64>, super::StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM nodes
+              WHERE project = ?1 AND label NOT IN ('File', 'Project')
+              ORDER BY id",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![project], |row| row.get(0))?;
+        let ids: Vec<i64> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids)
+    }
+
+    /// 按一组 ID 批量读取节点（语义检索结果回填详情用）。
+    pub fn find_nodes_by_ids(
+        &self,
+        project: &str,
+        ids: &[i64],
+    ) -> Result<Vec<Node>, super::StoreError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT id, project, label, name, qualified_name, file_path, start_line, end_line, properties
+               FROM nodes
+              WHERE project = ?1 AND id IN ({placeholders})
+              ORDER BY name"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+
+        let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::with_capacity(ids.len() + 1);
+        params.push(Box::new(project.to_string()));
+        for id in ids {
+            params.push(Box::new(*id));
+        }
+        let refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+        let rows = stmt.query_map(refs.as_slice(), row_2_node)?;
+        let nodes: Vec<Node> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(nodes)
+    }
+
     /// 按名字模糊搜索节点（LIKE 查询）
     ///
     /// 💡 SQL 的 LIKE + % 通配符
     ///    查询 "三" → 匹配 "张三"、"三体"、"三个火枪手"
     ///    对应 search 命令的 query 参数
-    pub fn find_nodes_by_name(&self, project: &str, name_pattern: &str) -> Result<Vec<Node>, super::StoreError> {
+    pub fn find_nodes_by_name(
+        &self,
+        project: &str,
+        name_pattern: &str,
+    ) -> Result<Vec<Node>, super::StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, project, label, name, qualified_name, file_path, start_line, end_line, properties
              FROM nodes WHERE project = ?1 AND name LIKE ?2
@@ -178,10 +245,9 @@ impl super::Store{
             "DELETE FROM nodes_fts WHERE rowid = ?1",
             rusqlite::params![id],
         )?;
-        let affected = self.conn.execute(
-            "DELETE FROM nodes WHERE id = ?1",
-            rusqlite::params![id],
-        )?;
+        let affected = self
+            .conn
+            .execute("DELETE FROM nodes WHERE id = ?1", rusqlite::params![id])?;
         Ok(affected > 0) // 如果影响了 0 行，说明没找到
     }
 }
@@ -196,10 +262,16 @@ mod tests {
         let store = Store::open_memory().expect("创建内存数据库");
         store.ensure_project("test_project").unwrap();
 
-        let node = Node::new("test_project", NodeLabel::Character, "张三", "test_project.张三");
+        let node = Node::new(
+            "test_project",
+            NodeLabel::Character,
+            "张三",
+            "test_project.张三",
+        );
         let id = store.upsert_node(&node).expect("插入节点");
 
-        let found = store.find_node_by_qn("test_project", "test_project.张三")
+        let found = store
+            .find_node_by_qn("test_project", "test_project.张三")
             .expect("查询应该成功")
             .expect("应该找到节点");
 
@@ -212,7 +284,8 @@ mod tests {
     fn test_find_nonexistent() {
         let store = Store::open_memory().expect("创建内存数据库");
 
-        let result = store.find_node_by_qn("test_project", "不存在的")
+        let result = store
+            .find_node_by_qn("test_project", "不存在的")
             .expect("查询应该成功");
 
         assert!(result.is_none());
@@ -224,11 +297,18 @@ mod tests {
         store.ensure_project("p1").unwrap();
 
         // 插入两个角色和一个地点
-        store.upsert_node(&Node::new("p1", NodeLabel::Character, "张三", "p1.张三")).unwrap();
-        store.upsert_node(&Node::new("p1", NodeLabel::Character, "李四", "p1.李四")).unwrap();
-        store.upsert_node(&Node::new("p1", NodeLabel::Location, "北京", "p1.北京")).unwrap();
+        store
+            .upsert_node(&Node::new("p1", NodeLabel::Character, "张三", "p1.张三"))
+            .unwrap();
+        store
+            .upsert_node(&Node::new("p1", NodeLabel::Character, "李四", "p1.李四"))
+            .unwrap();
+        store
+            .upsert_node(&Node::new("p1", NodeLabel::Location, "北京", "p1.北京"))
+            .unwrap();
 
-        let chars = store.find_nodes_by_label("p1", NodeLabel::Character)
+        let chars = store
+            .find_nodes_by_label("p1", NodeLabel::Character)
             .expect("查询角色");
 
         assert_eq!(chars.len(), 2);
@@ -241,14 +321,17 @@ mod tests {
         let store = Store::open_memory().expect("创建内存数据库");
         store.ensure_project("p1").unwrap();
 
-        store.upsert_node(&Node::new("p1", NodeLabel::Character, "张三", "p1.张三")).unwrap();
+        store
+            .upsert_node(&Node::new("p1", NodeLabel::Character, "张三", "p1.张三"))
+            .unwrap();
 
         // 改名字再插入（same qualified_name = 更新）
         let mut node = Node::new("p1", NodeLabel::Character, "张三（改）", "p1.张三");
         node.properties.insert("alias", "小张");
         store.upsert_node(&node).unwrap();
 
-        let found = store.find_node_by_qn("p1", "p1.张三")
+        let found = store
+            .find_node_by_qn("p1", "p1.张三")
             .expect("查询成功")
             .expect("应该存在");
 
@@ -270,7 +353,8 @@ mod tests {
         node2.properties.insert("personality", "勇敢");
         store.upsert_node(&node2).unwrap();
 
-        let found = store.find_node_by_qn("p1", "p1.张三")
+        let found = store
+            .find_node_by_qn("p1", "p1.张三")
             .expect("查询成功")
             .expect("应该存在");
 
@@ -284,11 +368,15 @@ mod tests {
     fn test_delete_node() {
         let store = Store::open_memory().expect("创建内存数据库");
         store.ensure_project("p1").unwrap();
-        let id = store.upsert_node(&Node::new("p1", NodeLabel::Character, "张三", "p1.张三")).unwrap();
+        let id = store
+            .upsert_node(&Node::new("p1", NodeLabel::Character, "张三", "p1.张三"))
+            .unwrap();
 
         assert!(store.delete_node(id).expect("删除应该成功"));
         assert!(store.find_node_by_id(id).expect("查询成功").is_none());
         // 删不存在的节点返回 false
-        assert!(!store.delete_node(999).expect("删除不存在节点应该返回 false"));
+        assert!(!store
+            .delete_node(999)
+            .expect("删除不存在节点应该返回 false"));
     }
 }

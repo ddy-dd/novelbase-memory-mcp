@@ -8,7 +8,10 @@
 use super::protocol::ToolResult;
 use crate::models::{Edge, EdgeType, Node, NodeLabel};
 use crate::store::Store;
+use crate::vector::{self, SemanticSearch};
 use serde_json::json;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 // ============================================================
 // 工具定义
@@ -108,6 +111,27 @@ pub fn all_tools() -> Vec<ToolDef> {
                         "description": "节点标签过滤（可选），如 character/location/chapter"
                     },
                     "limit": {"type": "number", "description": "最大返回数（默认 20）"}
+                },
+                "required": ["project", "query"]
+            }),
+        },
+        ToolDef {
+            name: "semantic_search",
+            description: "用 Milvus 向量检索按语义搜索节点——输入自然语言（如「性格孤高、结局悲惨的女性角色」），返回最相似的节点和相似度",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "项目名"},
+                    "query": {"type": "string", "description": "自然语言查询文本"},
+                    "label": {
+                        "type": "string",
+                        "description": "节点标签过滤（可选），如 character/location/note"
+                    },
+                    "source": {
+                        "type": "string",
+                        "description": "来源过滤（可选）：original 原著 / continuation 续写"
+                    },
+                    "limit": {"type": "number", "description": "返回数量（默认 10，最大 100）"}
                 },
                 "required": ["project", "query"]
             }),
@@ -309,6 +333,15 @@ struct SearchNodesArgs {
 }
 
 #[derive(serde::Deserialize)]
+struct SemanticSearchArgs {
+    project: String,
+    query: String,
+    label: Option<String>,
+    source: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(serde::Deserialize)]
 struct GetChapterCharsArgs {
     project: String,
     chapter_name: String,
@@ -341,22 +374,48 @@ struct ListForeshadowsArgs {
 // ═══════════════════════════════════════════════════════════════
 
 #[derive(serde::Deserialize)]
-struct StoryOverviewArgs { project: String }
+struct StoryOverviewArgs {
+    project: String,
+}
 
 #[derive(serde::Deserialize)]
-struct WritingContextArgs { project: String, chapter_name: String }
+struct WritingContextArgs {
+    project: String,
+    chapter_name: String,
+}
 
 #[derive(serde::Deserialize)]
-struct DetectChangesArgs { project: String, since: Option<String> }
+struct DetectChangesArgs {
+    project: String,
+    since: Option<String>,
+}
 
 #[derive(serde::Deserialize)]
-struct TracePlotlineArgs { project: String, start_name: String, direction: Option<String>, depth: Option<usize> }
+struct TracePlotlineArgs {
+    project: String,
+    start_name: String,
+    direction: Option<String>,
+    depth: Option<usize>,
+}
 
 #[derive(serde::Deserialize)]
-struct QueryNovelArgs { project: String, label: Option<String>, name_pattern: Option<String>, property_query: Option<serde_json::Value>, edge_type: Option<String>, edge_direction: Option<String>, limit: Option<usize> }
+struct QueryNovelArgs {
+    project: String,
+    label: Option<String>,
+    name_pattern: Option<String>,
+    property_query: Option<serde_json::Value>,
+    edge_type: Option<String>,
+    edge_direction: Option<String>,
+    limit: Option<usize>,
+}
 
 #[derive(serde::Deserialize)]
-struct ManageConfigArgs { project: String, action: String, key: Option<String>, value: Option<String> }
+struct ManageConfigArgs {
+    project: String,
+    action: String,
+    key: Option<String>,
+    value: Option<String>,
+}
 
 // ============================================================
 // 工具分发与处理
@@ -366,7 +425,12 @@ struct ManageConfigArgs { project: String, action: String, key: Option<String>, 
 ///
 /// 💡 参数 args 已经是解析好的 JSON Value
 ///    用 serde_json::from_value 可以进一步反序列化成具体类型
-pub fn dispatch_tool(store: &Store, tool_name: &str, args: serde_json::Value) -> ToolResult {
+pub fn dispatch_tool(
+    store: &Store,
+    semantic: &Arc<SemanticSearch>,
+    tool_name: &str,
+    args: serde_json::Value,
+) -> ToolResult {
     match tool_name {
         "add_character" => handle_add_character(store, args),
         "list_characters" => handle_list_characters(store, args),
@@ -374,6 +438,7 @@ pub fn dispatch_tool(store: &Store, tool_name: &str, args: serde_json::Value) ->
         "search_graph" => handle_search_graph(store, args),
         "get_node_info" => handle_get_node_info(store, args),
         "search_nodes" => handle_search_nodes(store, args),
+        "semantic_search" => handle_semantic_search(store, semantic, args),
         "get_chapter_characters" => handle_get_chapter_characters(store, args),
         "get_character_appearances" => handle_get_character_appearances(store, args),
         "get_project_stats" => handle_get_project_stats(store, args),
@@ -402,7 +467,9 @@ fn store_result<T>(
 
 /// 确保项目存在（自动创建），失败则返回错误
 fn ensure_project(store: &Store, name: &str) -> Result<(), ToolResult> {
-    store.ensure_project(name).map_err(|e| ToolResult::error(format!("创建项目失败: {}", e)))
+    store
+        .ensure_project(name)
+        .map_err(|e| ToolResult::error(format!("创建项目失败: {}", e)))
 }
 
 /// 添加角色
@@ -485,7 +552,13 @@ fn handle_add_relationship(store: &Store, args: serde_json::Value) -> ToolResult
 
     let edge = Edge::new(&params.project, a.id, b.id, edge_type);
     store_result(store.insert_edge(&edge), |id| {
-        format!("关系已添加 (ID: {}) — {} --[{}]--> {}", id, params.character_a, params.relationship_type.to_uppercase(), params.character_b)
+        format!(
+            "关系已添加 (ID: {}) — {} --[{}]--> {}",
+            id,
+            params.character_a,
+            params.relationship_type.to_uppercase(),
+            params.character_b
+        )
     })
 }
 
@@ -558,10 +631,24 @@ fn handle_get_node_info(store: &Store, args: serde_json::Value) -> ToolResult {
     if !edges.is_empty() {
         lines.push_str(&format!("\n🔗 关联关系 ({} 条):\n", edges.len()));
         for edge in &edges {
-            let other_id = if edge.source_id == node.id { edge.target_id } else { edge.source_id };
-            let direction = if edge.source_id == node.id { "→" } else { "←" };
+            let other_id = if edge.source_id == node.id {
+                edge.target_id
+            } else {
+                edge.source_id
+            };
+            let direction = if edge.source_id == node.id {
+                "→"
+            } else {
+                "←"
+            };
             if let Ok(Some(other)) = store.find_node_by_id(other_id) {
-                lines.push_str(&format!("  {} {} [{}] {}\n", node.name, direction, edge.edge_type.as_str(), other.name));
+                lines.push_str(&format!(
+                    "  {} {} [{}] {}\n",
+                    node.name,
+                    direction,
+                    edge.edge_type.as_str(),
+                    other.name
+                ));
             }
         }
     }
@@ -587,9 +674,15 @@ fn handle_search_nodes(store: &Store, args: serde_json::Value) -> ToolResult {
     let pattern = format!("%{}%", params.query);
 
     // 构建参数列表（动态 SQL 避免闭包类型不匹配）
-    let (sql, param_values): (String, Vec<Box<dyn rusqlite::types::ToSql>>) = if let Some(ref label) = params.label {
+    let (sql, param_values): (String, Vec<Box<dyn rusqlite::types::ToSql>>) = if let Some(
+        ref label,
+    ) = params.label
+    {
         if NodeLabel::from_str(label).is_none() {
-            return ToolResult::error(format!("未知标签: {}，可用: character/location/scene/chapter/plotline/timeline/item/note", label));
+            return ToolResult::error(format!(
+                "未知标签: {}，可用: character/location/scene/chapter/plotline/timeline/item/note",
+                label
+            ));
         }
         (
             "SELECT id, name, label FROM nodes WHERE project = ?1 AND label = ?2 AND name LIKE ?3 ORDER BY name LIMIT ?4".to_string(),
@@ -615,7 +708,11 @@ fn handle_search_nodes(store: &Store, args: serde_json::Value) -> ToolResult {
     match store.conn.prepare(&sql) {
         Ok(mut stmt) => {
             let rows = stmt.query_map(refs.as_slice(), |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
             });
 
             match rows {
@@ -624,9 +721,15 @@ fn handle_search_nodes(store: &Store, args: serde_json::Value) -> ToolResult {
                     if results.is_empty() {
                         ToolResult::text(format!("未找到匹配「{}」的节点", params.query))
                     } else {
-                        let mut lines = format!("🔍 搜索「{}」: 找到 {} 个节点\n", params.query, results.len());
+                        let mut lines = format!(
+                            "🔍 搜索「{}」: 找到 {} 个节点\n",
+                            params.query,
+                            results.len()
+                        );
                         for (id, name, label) in &results {
-                            let cn = NodeLabel::from_str(label).map(|l| l.cn_name()).unwrap_or(label);
+                            let cn = NodeLabel::from_str(label)
+                                .map(|l| l.cn_name())
+                                .unwrap_or(label);
                             lines.push_str(&format!("  - {} [{}] (ID: {})\n", name, cn, id));
                         }
                         ToolResult::text(lines)
@@ -637,6 +740,96 @@ fn handle_search_nodes(store: &Store, args: serde_json::Value) -> ToolResult {
         }
         Err(e) => ToolResult::error(format!("查询失败: {}", e)),
     }
+}
+
+/// 语义检索（Milvus 向量库）
+fn handle_semantic_search(
+    store: &Store,
+    semantic: &Arc<SemanticSearch>,
+    args: serde_json::Value,
+) -> ToolResult {
+    let params: SemanticSearchArgs = match serde_json::from_value(args) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::error(format!("参数解析失败: {}", e)),
+    };
+    if let Err(e) = ensure_project(store, &params.project) {
+        return e;
+    }
+
+    let label = match params.label.as_deref() {
+        Some(label) => match vector::text::canonical_label(label) {
+            Some(label) => Some(label),
+            None => {
+                return ToolResult::error(format!(
+                    "未知标签: {}，可用: character/location/scene/chapter/plotline/timeline/item/note/organization",
+                    label
+                ))
+            }
+        },
+        None => None,
+    };
+    let limit = params.limit.unwrap_or(10).clamp(1, 100);
+
+    let hits = match semantic.search(
+        &params.project,
+        &params.query,
+        label.as_deref(),
+        params.source.as_deref(),
+        limit,
+    ) {
+        Ok(hits) => hits,
+        Err(e) => {
+            return ToolResult::error(format!(
+                "语义检索失败: {e:#}\n\
+                 请确认 Milvus 已启动：docker compose -f docker-compose.milvus.yml up -d\n\
+                 首次运行还需要配置 QWEN_API_KEY（可用 `novelbase-memory-mcp milvus-status` 检查）\n\
+                 如果刚导入过数据，可运行：novelbase-memory-mcp cli vectorize --project {}",
+                params.project
+            ))
+        }
+    };
+
+    if hits.is_empty() {
+        return ToolResult::text(format!("没有找到与「{}」语义相近的节点", params.query));
+    }
+
+    let ids: Vec<i64> = hits.iter().map(|hit| hit.node_id).collect();
+    let by_id: HashMap<i64, Node> = match store.find_nodes_by_ids(&params.project, &ids) {
+        Ok(nodes) => nodes.into_iter().map(|node| (node.id, node)).collect(),
+        Err(_) => HashMap::new(),
+    };
+
+    let mut lines = format!(
+        "🔎 语义搜索「{}」（Milvus）: {} 个结果\n\n",
+        params.query,
+        hits.len()
+    );
+    for hit in &hits {
+        let cn = NodeLabel::from_str(&hit.label)
+            .map(|label| label.cn_name().to_string())
+            .unwrap_or_else(|| hit.label.clone());
+        lines.push_str(&format!(
+            "  - {} [{}]  相似度 {:.4}  (ID: {})\n",
+            hit.name, cn, hit.score, hit.node_id
+        ));
+        if let Some(node) = by_id.get(&hit.node_id) {
+            for key in [
+                "aliases",
+                "identity",
+                "personality",
+                "motivation",
+                "fate",
+                "description",
+            ] {
+                if let Some(value) = node.properties.get_str(key) {
+                    if !value.trim().is_empty() {
+                        lines.push_str(&format!("      {}: {}\n", key, value));
+                    }
+                }
+            }
+        }
+    }
+    ToolResult::text(lines)
 }
 
 /// 获取章节角色列表
@@ -784,12 +977,14 @@ fn handle_get_project_stats(store: &Store, args: serde_json::Value) -> ToolResul
         "SELECT n.name, COUNT(e.id) as apps FROM nodes n \
          LEFT JOIN edges e ON e.source_id = n.id AND e.type = 'APPEARS_IN' \
          WHERE n.project = ?1 AND n.label = 'Character' \
-         GROUP BY n.id ORDER BY apps DESC LIMIT 5"
+         GROUP BY n.id ORDER BY apps DESC LIMIT 5",
     ) {
         if let Ok(rows) = stmt.query_map(rusqlite::params![params.project], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         }) {
-            for row in rows.flatten() { top_chars.push(row); }
+            for row in rows.flatten() {
+                top_chars.push(row);
+            }
         }
     }
 
@@ -800,7 +995,9 @@ fn handle_get_project_stats(store: &Store, args: serde_json::Value) -> ToolResul
 
     lines.push_str(&format!("\n📂 节点类型分布:\n"));
     for (label, count) in &node_types {
-        let cn = NodeLabel::from_str(label).map(|l| l.cn_name()).unwrap_or(label);
+        let cn = NodeLabel::from_str(label)
+            .map(|l| l.cn_name())
+            .unwrap_or(label);
         lines.push_str(&format!("  {}: {}\n", cn, count));
     }
 
@@ -813,7 +1010,8 @@ fn handle_get_project_stats(store: &Store, args: serde_json::Value) -> ToolResul
 
     // 最新索引信息
     if let Ok(Some(trace)) = store.get_latest_trace(&params.project) {
-        lines.push_str(&format!("\n🕐 最后索引: {} ({}ms, {})\n",
+        lines.push_str(&format!(
+            "\n🕐 最后索引: {} ({}ms, {})\n",
             trace.started_at.get(..19).unwrap_or("--"),
             trace.duration_ms,
             trace.mode,
@@ -855,25 +1053,43 @@ fn handle_query_connections(store: &Store, args: serde_json::Value) -> ToolResul
     for edge in &edges {
         if edge.source_id == node.id {
             if let Ok(Some(other)) = store.find_node_by_id(edge.target_id) {
-                let cn = NodeLabel::from_str(other.label.as_str()).map(|l| l.cn_name()).unwrap_or("节点");
-                lines.push_str(&format!("    → {} [{}] ({})\n", other.name, cn, edge.edge_type.as_str()));
+                let cn = NodeLabel::from_str(other.label.as_str())
+                    .map(|l| l.cn_name())
+                    .unwrap_or("节点");
+                lines.push_str(&format!(
+                    "    → {} [{}] ({})\n",
+                    other.name,
+                    cn,
+                    edge.edge_type.as_str()
+                ));
                 out_count += 1;
             }
         }
     }
-    if out_count == 0 { lines.push_str("    （无）\n"); }
+    if out_count == 0 {
+        lines.push_str("    （无）\n");
+    }
 
     lines.push_str("  📥 被关联:\n");
     for edge in &edges {
         if edge.target_id == node.id {
             if let Ok(Some(other)) = store.find_node_by_id(edge.source_id) {
-                let cn = NodeLabel::from_str(other.label.as_str()).map(|l| l.cn_name()).unwrap_or("节点");
-                lines.push_str(&format!("    ← {} [{}] ({})\n", other.name, cn, edge.edge_type.as_str()));
+                let cn = NodeLabel::from_str(other.label.as_str())
+                    .map(|l| l.cn_name())
+                    .unwrap_or("节点");
+                lines.push_str(&format!(
+                    "    ← {} [{}] ({})\n",
+                    other.name,
+                    cn,
+                    edge.edge_type.as_str()
+                ));
                 in_count += 1;
             }
         }
     }
-    if in_count == 0 { lines.push_str("    （无）\n"); }
+    if in_count == 0 {
+        lines.push_str("    （无）\n");
+    }
 
     lines.push_str(&format!("\n共 {} 条关系", edges.len()));
     ToolResult::text(lines)
@@ -896,20 +1112,31 @@ fn handle_list_unresolved_foreshadows(store: &Store, args: serde_json::Value) ->
         "SELECT id, name, properties FROM nodes \
          WHERE project = ?1 AND label = 'Note' \
          AND json_extract(properties, '$.foreshadow_status') = 'pending' \
-         ORDER BY id"
+         ORDER BY id",
     ) {
         Ok(mut stmt) => {
             if let Ok(rows) = stmt.query_map(rusqlite::params![params.project], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
             }) {
                 let results: Vec<_> = rows.flatten().collect();
                 if results.is_empty() {
-                    return ToolResult::text("🎉 没有待收回的伏笔，所有伏笔都已经回收了！".to_string());
+                    return ToolResult::text(
+                        "🎉 没有待收回的伏笔，所有伏笔都已经回收了！".to_string(),
+                    );
                 }
                 for (id, name, props_str) in &results {
                     let desc = if let Ok(v) = serde_json::from_str::<serde_json::Value>(props_str) {
-                        v.get("description").and_then(|d| d.as_str()).unwrap_or("").to_string()
-                    } else { String::new() };
+                        v.get("description")
+                            .and_then(|d| d.as_str())
+                            .unwrap_or("")
+                            .to_string()
+                    } else {
+                        String::new()
+                    };
                     lines.push_str(&format!("  ⏳ {} → {} (ID: {})\n", name, desc, id));
                 }
             }
@@ -930,7 +1157,9 @@ fn handle_get_story_overview(store: &Store, args: serde_json::Value) -> ToolResu
         Ok(p) => p,
         Err(e) => return ToolResult::error(format!("参数解析失败: {}", e)),
     };
-    if let Err(e) = ensure_project(store, &params.project) { return e; }
+    if let Err(e) = ensure_project(store, &params.project) {
+        return e;
+    }
 
     let overview = match store.get_story_overview(&params.project) {
         Ok(o) => o,
@@ -938,9 +1167,14 @@ fn handle_get_story_overview(store: &Store, args: serde_json::Value) -> ToolResu
     };
 
     let mut lines = format!("📊 故事全景 — {}\n\n", params.project);
-    lines.push_str(&format!("📦 总览: {} 节点, {} 条边\n", overview.total_nodes, overview.total_edges));
-    lines.push_str(&format!("📖 章节: {} | 🎬 场景: {} | 📍 地点: {}\n\n",
-        overview.chapter_count, overview.scene_count, overview.location_count));
+    lines.push_str(&format!(
+        "📦 总览: {} 节点, {} 条边\n",
+        overview.total_nodes, overview.total_edges
+    ));
+    lines.push_str(&format!(
+        "📖 章节: {} | 🎬 场景: {} | 📍 地点: {}\n\n",
+        overview.chapter_count, overview.scene_count, overview.location_count
+    ));
 
     lines.push_str("📂 节点类型分布:\n");
     for nc in &overview.node_type_counts {
@@ -955,8 +1189,10 @@ fn handle_get_story_overview(store: &Store, args: serde_json::Value) -> ToolResu
     }
 
     if overview.pending_foreshadows > 0 || overview.resolved_foreshadows > 0 {
-        lines.push_str(&format!("\n🎯 伏笔状态: ⏳{} 待收回 / ✅{} 已收回\n",
-            overview.pending_foreshadows, overview.resolved_foreshadows));
+        lines.push_str(&format!(
+            "\n🎯 伏笔状态: ⏳{} 待收回 / ✅{} 已收回\n",
+            overview.pending_foreshadows, overview.resolved_foreshadows
+        ));
     }
 
     if !overview.top_characters.is_empty() {
@@ -975,7 +1211,8 @@ fn handle_get_story_overview(store: &Store, args: serde_json::Value) -> ToolResu
 
     // 最近索引信息
     if let Ok(Some(trace)) = store.get_latest_trace(&params.project) {
-        lines.push_str(&format!("\n🕐 最后索引: {} ({}ms, {})\n",
+        lines.push_str(&format!(
+            "\n🕐 最后索引: {} ({}ms, {})\n",
             trace.started_at.get(..19).unwrap_or("--"),
             trace.duration_ms,
             trace.mode,
@@ -991,7 +1228,9 @@ fn handle_get_writing_context(store: &Store, args: serde_json::Value) -> ToolRes
         Ok(p) => p,
         Err(e) => return ToolResult::error(format!("参数解析失败: {}", e)),
     };
-    if let Err(e) = ensure_project(store, &params.project) { return e; }
+    if let Err(e) = ensure_project(store, &params.project) {
+        return e;
+    }
 
     let ctx = match store.get_writing_context(&params.project, &params.chapter_name) {
         Ok(c) => c,
@@ -1005,26 +1244,41 @@ fn handle_get_writing_context(store: &Store, args: serde_json::Value) -> ToolRes
         lines.push_str(&format!("🎭 出场角色 ({} 个):\n", ctx.characters.len()));
         for c in &ctx.characters {
             lines.push_str(&format!("  - {}", c.name));
-            if !c.aliases.is_empty() { lines.push_str(&format!("（{}）", c.aliases)); }
+            if !c.aliases.is_empty() {
+                lines.push_str(&format!("（{}）", c.aliases));
+            }
             lines.push_str("\n");
-            if !c.identity.is_empty() { lines.push_str(&format!("    身份: {}\n", c.identity)); }
-            if !c.personality.is_empty() { lines.push_str(&format!("    性格: {}\n", c.personality)); }
-            if !c.motivation.is_empty() { lines.push_str(&format!("    动机: {}\n", c.motivation)); }
+            if !c.identity.is_empty() {
+                lines.push_str(&format!("    身份: {}\n", c.identity));
+            }
+            if !c.personality.is_empty() {
+                lines.push_str(&format!("    性格: {}\n", c.personality));
+            }
+            if !c.motivation.is_empty() {
+                lines.push_str(&format!("    动机: {}\n", c.motivation));
+            }
         }
         lines.push_str("\n");
     }
 
     if !ctx.locations.is_empty() {
         lines.push_str(&format!("📍 地点 ({} 个):\n", ctx.locations.len()));
-        for loc in &ctx.locations { lines.push_str(&format!("  📍 {}\n", loc)); }
+        for loc in &ctx.locations {
+            lines.push_str(&format!("  📍 {}\n", loc));
+        }
         lines.push_str("\n");
     }
 
     if !ctx.active_foreshadows.is_empty() {
-        lines.push_str(&format!("⏳ 待回收伏笔 ({} 个):\n", ctx.active_foreshadows.len()));
+        lines.push_str(&format!(
+            "⏳ 待回收伏笔 ({} 个):\n",
+            ctx.active_foreshadows.len()
+        ));
         for fw in &ctx.active_foreshadows {
             lines.push_str(&format!("  ⏳ {}", fw.name));
-            if !fw.description.is_empty() { lines.push_str(&format!(" → {}", fw.description)); }
+            if !fw.description.is_empty() {
+                lines.push_str(&format!(" → {}", fw.description));
+            }
             lines.push_str("\n");
         }
         lines.push_str("\n");
@@ -1032,13 +1286,20 @@ fn handle_get_writing_context(store: &Store, args: serde_json::Value) -> ToolRes
 
     if !ctx.conflicts.is_empty() {
         lines.push_str(&format!("⚡ 冲突/笔记 ({} 个):\n", ctx.conflicts.len()));
-        for c in &ctx.conflicts { lines.push_str(&format!("  ⚡ {}\n", c)); }
+        for c in &ctx.conflicts {
+            lines.push_str(&format!("  ⚡ {}\n", c));
+        }
         lines.push_str("\n");
     }
 
     if !ctx.connected_plotlines.is_empty() {
-        lines.push_str(&format!("📜 关联故事线 ({} 条):\n", ctx.connected_plotlines.len()));
-        for pl in &ctx.connected_plotlines { lines.push_str(&format!("  📌 {}\n", pl)); }
+        lines.push_str(&format!(
+            "📜 关联故事线 ({} 条):\n",
+            ctx.connected_plotlines.len()
+        ));
+        for pl in &ctx.connected_plotlines {
+            lines.push_str(&format!("  📌 {}\n", pl));
+        }
     }
 
     ToolResult::text(lines)
@@ -1050,7 +1311,9 @@ fn handle_detect_changes(store: &Store, args: serde_json::Value) -> ToolResult {
         Ok(p) => p,
         Err(e) => return ToolResult::error(format!("参数解析失败: {}", e)),
     };
-    if let Err(e) = ensure_project(store, &params.project) { return e; }
+    if let Err(e) = ensure_project(store, &params.project) {
+        return e;
+    }
 
     let since = params.since.as_deref().unwrap_or("HEAD~1");
     let changes = match store.get_recent_changes(&params.project, since) {
@@ -1063,20 +1326,36 @@ fn handle_detect_changes(store: &Store, args: serde_json::Value) -> ToolResult {
     }
 
     let mut lines = format!("📋 变更检测 (自 {}):\n\n", since);
-    let mut adds = 0; let mut mods = 0; let mut dels = 0;
+    let mut adds = 0;
+    let mut mods = 0;
+    let mut dels = 0;
 
     for change in &changes {
         let status = change["status"].as_str().unwrap_or("");
         let file_path = change["file_path"].as_str().unwrap_or("");
         match status {
-            "A" => { adds += 1; lines.push_str(&format!("  🟢 新增: {}\n", file_path)); }
-            "M" => { mods += 1; lines.push_str(&format!("  🟡 修改: {}\n", file_path)); }
-            "D" => { dels += 1; lines.push_str(&format!("  🔴 删除: {}\n", file_path)); }
-            _ => { lines.push_str(&format!("  ⚪ {}: {}\n", status, file_path)); }
+            "A" => {
+                adds += 1;
+                lines.push_str(&format!("  🟢 新增: {}\n", file_path));
+            }
+            "M" => {
+                mods += 1;
+                lines.push_str(&format!("  🟡 修改: {}\n", file_path));
+            }
+            "D" => {
+                dels += 1;
+                lines.push_str(&format!("  🔴 删除: {}\n", file_path));
+            }
+            _ => {
+                lines.push_str(&format!("  ⚪ {}: {}\n", status, file_path));
+            }
         }
     }
 
-    lines.push_str(&format!("\n总计: {} 新增, {} 修改, {} 删除", adds, mods, dels));
+    lines.push_str(&format!(
+        "\n总计: {} 新增, {} 修改, {} 删除",
+        adds, mods, dels
+    ));
     ToolResult::text(lines)
 }
 
@@ -1086,7 +1365,9 @@ fn handle_trace_plotline(store: &Store, args: serde_json::Value) -> ToolResult {
         Ok(p) => p,
         Err(e) => return ToolResult::error(format!("参数解析失败: {}", e)),
     };
-    if let Err(e) = ensure_project(store, &params.project) { return e; }
+    if let Err(e) = ensure_project(store, &params.project) {
+        return e;
+    }
 
     let qn = format!("{}.{}", params.project, params.start_name);
     let start = match store.find_node_by_qn(&params.project, &qn) {
@@ -1108,30 +1389,40 @@ fn handle_trace_plotline(store: &Store, args: serde_json::Value) -> ToolResult {
     queue.push_back((start.id, 0usize, String::new()));
 
     while let Some((node_id, level, incoming_edge)) = queue.pop_front() {
-        if level > depth { continue; }
+        if level > depth {
+            continue;
+        }
 
         if level > 0 {
             if let Ok(Some(node)) = store.find_node_by_id(node_id) {
                 let cn = crate::models::NodeLabel::from_str(node.label.as_str())
-                    .map(|l| l.cn_name()).unwrap_or("未知");
+                    .map(|l| l.cn_name())
+                    .unwrap_or("未知");
                 path.push((node.name, cn.to_string(), incoming_edge, level));
             }
         }
 
-        if level >= depth { continue; }
+        if level >= depth {
+            continue;
+        }
 
         if let Ok(edges) = store.find_edges_for_node(node_id) {
             for edge in &edges {
                 if edge.edge_type != crate::models::EdgeType::Foreshadows
-                    && edge.edge_type != crate::models::EdgeType::LeadsTo {
+                    && edge.edge_type != crate::models::EdgeType::LeadsTo
+                {
                     continue;
                 }
 
                 let next_id = if edge.source_id == node_id {
-                    if direction == "inbound" { continue; }
+                    if direction == "inbound" {
+                        continue;
+                    }
                     edge.target_id
                 } else {
-                    if direction == "outbound" { continue; }
+                    if direction == "outbound" {
+                        continue;
+                    }
                     edge.source_id
                 };
 
@@ -1144,16 +1435,27 @@ fn handle_trace_plotline(store: &Store, args: serde_json::Value) -> ToolResult {
 
     if path.is_empty() {
         let cn = crate::models::NodeLabel::from_str(start.label.as_str())
-            .map(|l| l.cn_name()).unwrap_or("未知");
-        ToolResult::text(format!("🔗 \"{}\" [{}] 未发现 FORESHADOWS/LEADS_TO 关联", params.start_name, cn))
+            .map(|l| l.cn_name())
+            .unwrap_or("未知");
+        ToolResult::text(format!(
+            "🔗 \"{}\" [{}] 未发现 FORESHADOWS/LEADS_TO 关联",
+            params.start_name, cn
+        ))
     } else {
-        let mut lines = format!("🔗 情节线追踪 — \"{}\" (深度 {}):\n\n", params.start_name, depth);
+        let mut lines = format!(
+            "🔗 情节线追踪 — \"{}\" (深度 {}):\n\n",
+            params.start_name, depth
+        );
         let scn = crate::models::NodeLabel::from_str(start.label.as_str())
-            .map(|l| l.cn_name()).unwrap_or("未知");
+            .map(|l| l.cn_name())
+            .unwrap_or("未知");
         lines.push_str(&format!("  🎯 {} [{}]\n", start.name, scn));
         for (name, label, edge_type, lvl) in &path {
             let indent = "  ".repeat(*lvl);
-            lines.push_str(&format!("  {}--[{}]--> {} [{}] (深度 {})\n", indent, edge_type, name, label, lvl));
+            lines.push_str(&format!(
+                "  {}--[{}]--> {} [{}] (深度 {})\n",
+                indent, edge_type, name, label, lvl
+            ));
         }
         ToolResult::text(lines)
     }
@@ -1165,7 +1467,9 @@ fn handle_query_novel(store: &Store, args: serde_json::Value) -> ToolResult {
         Ok(p) => p,
         Err(e) => return ToolResult::error(format!("参数解析失败: {}", e)),
     };
-    if let Err(e) = ensure_project(store, &params.project) { return e; }
+    if let Err(e) = ensure_project(store, &params.project) {
+        return e;
+    }
 
     let limit = params.limit.unwrap_or(50).min(200);
 
@@ -1177,31 +1481,49 @@ fn handle_query_novel(store: &Store, args: serde_json::Value) -> ToolResult {
         };
         let edge_dir = params.edge_direction.as_deref().unwrap_or("outbound");
 
-        let source_label = params.label.as_ref()
+        let source_label = params
+            .label
+            .as_ref()
             .and_then(|l| crate::models::NodeLabel::from_str(l));
         let name_filter = params.name_pattern.as_deref();
 
         let mut results = Vec::new();
         if let Ok(edges) = store.find_edges_by_type(&params.project, edge_type.clone()) {
             for edge in &edges {
-                if results.len() >= limit { break; }
+                if results.len() >= limit {
+                    break;
+                }
                 let (from_id, to_id) = match edge_dir {
                     "inbound" => (edge.target_id, edge.source_id),
                     _ => (edge.source_id, edge.target_id),
                 };
-                if let (Ok(Some(from)), Ok(Some(to))) = (store.find_node_by_id(from_id), store.find_node_by_id(to_id)) {
+                if let (Ok(Some(from)), Ok(Some(to))) =
+                    (store.find_node_by_id(from_id), store.find_node_by_id(to_id))
+                {
                     if let Some(sl) = &source_label {
-                        if from.label != *sl { continue; }
+                        if from.label != *sl {
+                            continue;
+                        }
                     }
                     if let Some(np) = name_filter {
-                        if !from.name.contains(np) { continue; }
+                        if !from.name.contains(np) {
+                            continue;
+                        }
                     }
                     let from_cn = crate::models::NodeLabel::from_str(from.label.as_str())
-                        .map(|l| l.cn_name()).unwrap_or("未知");
+                        .map(|l| l.cn_name())
+                        .unwrap_or("未知");
                     let to_cn = crate::models::NodeLabel::from_str(to.label.as_str())
-                        .map(|l| l.cn_name()).unwrap_or("未知");
-                    results.push(format!("  {} [{}] --[{}]--> {} [{}]",
-                        from.name, from_cn, edge_type.as_str(), to.name, to_cn));
+                        .map(|l| l.cn_name())
+                        .unwrap_or("未知");
+                    results.push(format!(
+                        "  {} [{}] --[{}]--> {} [{}]",
+                        from.name,
+                        from_cn,
+                        edge_type.as_str(),
+                        to.name,
+                        to_cn
+                    ));
                 }
             }
         }
@@ -1210,7 +1532,9 @@ fn handle_query_novel(store: &Store, args: serde_json::Value) -> ToolResult {
             return ToolResult::text("未找到匹配的关联关系".to_string());
         }
         let mut lines = format!("🔗 查询结果 ({} 条):\n", results.len());
-        for r in &results { lines.push_str(&format!("{}\n", r)); }
+        for r in &results {
+            lines.push_str(&format!("{}\n", r));
+        }
         return ToolResult::text(lines);
     }
 
@@ -1221,7 +1545,10 @@ fn handle_query_novel(store: &Store, args: serde_json::Value) -> ToolResult {
             None => return ToolResult::error(format!("未知标签: {}", label_str)),
         }
     } else if params.name_pattern.is_some() {
-        store.find_nodes_by_name(&params.project, params.name_pattern.as_deref().unwrap_or(""))
+        store.find_nodes_by_name(
+            &params.project,
+            params.name_pattern.as_deref().unwrap_or(""),
+        )
     } else {
         // 默认：列出所有标签类型的节点
         let mut all = Vec::new();
@@ -1255,7 +1582,9 @@ fn handle_query_novel(store: &Store, args: serde_json::Value) -> ToolResult {
                 for (k, v) in obj {
                     let nv = n.properties.get_str(k).unwrap_or("");
                     let target = v.as_str().unwrap_or("");
-                    if nv != target { return false; }
+                    if nv != target {
+                        return false;
+                    }
                 }
                 true
             });
@@ -1279,7 +1608,8 @@ fn handle_query_novel(store: &Store, args: serde_json::Value) -> ToolResult {
     let mut lines = format!("🔍 查询结果 — 找到 {} 个节点:\n\n", nodes.len());
     for n in &nodes {
         let cn = crate::models::NodeLabel::from_str(n.label.as_str())
-            .map(|l| l.cn_name()).unwrap_or("未知");
+            .map(|l| l.cn_name())
+            .unwrap_or("未知");
         lines.push_str(&format!("  [{}] {} (ID: {})\n", cn, n.name, n.id));
 
         if let Some(pq) = params.property_query.as_ref() {
@@ -1302,7 +1632,9 @@ fn handle_manage_config(store: &Store, args: serde_json::Value) -> ToolResult {
         Ok(p) => p,
         Err(e) => return ToolResult::error(format!("参数解析失败: {}", e)),
     };
-    if let Err(e) = ensure_project(store, &params.project) { return e; }
+    if let Err(e) = ensure_project(store, &params.project) {
+        return e;
+    }
 
     match params.action.as_str() {
         "get" => {
@@ -1330,23 +1662,21 @@ fn handle_manage_config(store: &Store, args: serde_json::Value) -> ToolResult {
                 Err(e) => ToolResult::error(format!("设置失败: {}", e)),
             }
         }
-        "list" => {
-            match store.list_configs(&params.project) {
-                Ok(configs) => {
-                    if configs.is_empty() {
-                        ToolResult::text("暂无配置项".to_string())
-                    } else {
-                        let mut lines = format!("📋 配置列表 (项目: {}):\n", params.project);
-                        for c in &configs {
-                            let ts = c.updated_at.as_str().get(..19).unwrap_or("--");
-                            lines.push_str(&format!("  {} = {} (更新于 {})\n", c.key, c.value, ts));
-                        }
-                        ToolResult::text(lines)
+        "list" => match store.list_configs(&params.project) {
+            Ok(configs) => {
+                if configs.is_empty() {
+                    ToolResult::text("暂无配置项".to_string())
+                } else {
+                    let mut lines = format!("📋 配置列表 (项目: {}):\n", params.project);
+                    for c in &configs {
+                        let ts = c.updated_at.as_str().get(..19).unwrap_or("--");
+                        lines.push_str(&format!("  {} = {} (更新于 {})\n", c.key, c.value, ts));
                     }
+                    ToolResult::text(lines)
                 }
-                Err(e) => ToolResult::error(format!("查询失败: {}", e)),
             }
-        }
+            Err(e) => ToolResult::error(format!("查询失败: {}", e)),
+        },
         "delete" => {
             let key = match params.key {
                 Some(k) => k,
@@ -1358,6 +1688,9 @@ fn handle_manage_config(store: &Store, args: serde_json::Value) -> ToolResult {
                 Err(e) => ToolResult::error(format!("删除失败: {}", e)),
             }
         }
-        _ => ToolResult::error(format!("未知操作: {}（可用: get/set/list/delete）", params.action)),
+        _ => ToolResult::error(format!(
+            "未知操作: {}（可用: get/set/list/delete）",
+            params.action
+        )),
     }
 }

@@ -7,28 +7,51 @@
 //! - 节点按连接数分大小，按类型分颜色
 //! - 边按类型分颜色 + 箭头
 
-use axum::{extract::Query, response::Html, routing::{get, post}, Json, Router};
+use crate::store::Store;
+use crate::vector::SemanticSearch;
+use axum::{
+    extract::Query,
+    response::Html,
+    routing::{get, post},
+    Json, Router,
+};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use crate::store::Store;
 
 #[derive(Serialize)]
-struct GraphNode { id: i64, name: String, label: String, group: String, props: serde_json::Value, status: String }
+struct GraphNode {
+    id: i64,
+    name: String,
+    label: String,
+    group: String,
+    props: serde_json::Value,
+    status: String,
+}
 #[derive(Serialize)]
-struct GraphLink { source: i64, target: i64, edge_type: String }
+struct GraphLink {
+    source: i64,
+    target: i64,
+    edge_type: String,
+}
 #[derive(Serialize)]
-struct GraphData { nodes: Vec<GraphNode>, links: Vec<GraphLink> }
+struct GraphData {
+    nodes: Vec<GraphNode>,
+    links: Vec<GraphLink>,
+}
 #[derive(serde::Deserialize)]
-struct ProjectParam { project: Option<String> }
+struct ProjectParam {
+    project: Option<String>,
+}
 
 // 图查询参数
 #[derive(serde::Deserialize)]
 struct QueryParam {
     project: Option<String>,
-    q: Option<String>,         // 搜索角色名
-    to: Option<String>,        // 搜索关联到谁
-    r#type: Option<String>,    // 关系类型过滤
+    q: Option<String>,      // 搜索角色名
+    to: Option<String>,     // 搜索关联到谁
+    r#type: Option<String>, // 关系类型过滤
 }
 
 // 查询结果：匹配的节点 + 它们的连接
@@ -79,7 +102,9 @@ fn label_to_group(label: &str) -> String {
 
 // 时间线参数
 #[derive(serde::Deserialize)]
-struct TimelineParam { project: Option<String> }
+struct TimelineParam {
+    project: Option<String>,
+}
 
 // 时间线事件
 #[derive(Serialize)]
@@ -131,39 +156,76 @@ struct ChapterStat {
     character_count: i64,
 }
 
-pub struct UIServer { db_path: String }
+pub struct UIServer {
+    db_path: String,
+    semantic: Arc<SemanticSearch>,
+}
 
 impl UIServer {
-    pub fn new(db_path: &str) -> Self { Self { db_path: db_path.to_string() } }
+    pub fn new(db_path: &str, semantic: Arc<SemanticSearch>) -> Self {
+        Self {
+            db_path: db_path.to_string(),
+            semantic,
+        }
+    }
 
     pub async fn run(&self, port: u16) -> anyhow::Result<()> {
         let db_path = Arc::new(self.db_path.clone());
+        let semantic = self.semantic.clone();
         let app = Router::new()
             .route("/", get(index_html))
-            .route("/api/graph", get({
-                let p = db_path.clone(); move |q| graph_handler(q, p.clone())
-            }))
-            .route("/api/projects", get({
-                let p = db_path.clone(); move || projects_handler(p.clone())
-            }))
-            .route("/api/stats", get({
-                let p = db_path.clone(); move |q| stats_handler(q, p.clone())
-            }))
-            .route("/api/traces", get({
-                let p = db_path.clone(); move |q| traces_handler(q, p.clone())
-            }))
-            .route("/api/query", get({
-                let p = db_path.clone(); move |q| query_handler(q, p.clone())
-            }))
-            .route("/api/graph-query", post({
-                let p = db_path.clone();
-                move |params: Json<GraphQueryRequest>| async move {
-                    graph_query_handler(params.0, p.clone()).await
-                }
-            }))
-            .route("/api/timeline", get({
-                let p = db_path.clone(); move |q| timeline_handler(q, p.clone())
-            }));
+            .route(
+                "/api/graph",
+                get({
+                    let p = db_path.clone();
+                    move |q| graph_handler(q, p.clone())
+                }),
+            )
+            .route(
+                "/api/projects",
+                get({
+                    let p = db_path.clone();
+                    move || projects_handler(p.clone())
+                }),
+            )
+            .route(
+                "/api/stats",
+                get({
+                    let p = db_path.clone();
+                    move |q| stats_handler(q, p.clone())
+                }),
+            )
+            .route(
+                "/api/traces",
+                get({
+                    let p = db_path.clone();
+                    move |q| traces_handler(q, p.clone())
+                }),
+            )
+            .route(
+                "/api/query",
+                get({
+                    let p = db_path.clone();
+                    move |q| query_handler(q, p.clone())
+                }),
+            )
+            .route(
+                "/api/graph-query",
+                post({
+                    let p = db_path.clone();
+                    let s = semantic.clone();
+                    move |params: Json<GraphQueryRequest>| async move {
+                        graph_query_handler(params.0, p.clone(), s.clone()).await
+                    }
+                }),
+            )
+            .route(
+                "/api/timeline",
+                get({
+                    let p = db_path.clone();
+                    move |q| timeline_handler(q, p.clone())
+                }),
+            );
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
         println!("🌐 打开浏览器: http://localhost:{}/", port);
         println!("   按 Ctrl+C 停止");
@@ -173,9 +235,20 @@ impl UIServer {
     }
 }
 
-async fn graph_handler(Query(params): Query<ProjectParam>, db_path: Arc<String>) -> Json<GraphData> {
+async fn graph_handler(
+    Query(params): Query<ProjectParam>,
+    db_path: Arc<String>,
+) -> Json<GraphData> {
     let project = params.project.as_deref().unwrap_or("default");
-    let store = match Store::open(db_path.as_str()) { Ok(s) => s, Err(_) => return Json(GraphData { nodes: vec![], links: vec![] }) };
+    let store = match Store::open(db_path.as_str()) {
+        Ok(s) => s,
+        Err(_) => {
+            return Json(GraphData {
+                nodes: vec![],
+                links: vec![],
+            })
+        }
+    };
 
     // 先查所有边，统计每个角色的出场次数
     let mut char_apps: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
@@ -189,9 +262,12 @@ async fn graph_handler(Query(params): Query<ProjectParam>, db_path: Arc<String>)
     let max_apps = char_apps.values().copied().max().unwrap_or(0).max(1) as f64;
 
     let labels = [
-        crate::models::NodeLabel::Character, crate::models::NodeLabel::Location,
-        crate::models::NodeLabel::File, crate::models::NodeLabel::Scene,
-        crate::models::NodeLabel::Item, crate::models::NodeLabel::Note,
+        crate::models::NodeLabel::Character,
+        crate::models::NodeLabel::Location,
+        crate::models::NodeLabel::File,
+        crate::models::NodeLabel::Scene,
+        crate::models::NodeLabel::Item,
+        crate::models::NodeLabel::Note,
     ];
     let mut nodes = Vec::new();
     for label in labels {
@@ -213,42 +289,89 @@ async fn graph_handler(Query(params): Query<ProjectParam>, db_path: Arc<String>)
                 let status = if n.label == crate::models::NodeLabel::Character {
                     let apps = char_apps.get(&n.id).copied().unwrap_or(0) as f64;
                     let ratio = apps / max_apps;
-                    if apps == 0.0 { "unknown".to_string() }
-                    else if ratio > 0.5 { "protagonist".to_string() }
-                    else if ratio > 0.2 { "supporting".to_string() }
-                    else { "extra".to_string() }
+                    if apps == 0.0 {
+                        "unknown".to_string()
+                    } else if ratio > 0.5 {
+                        "protagonist".to_string()
+                    } else if ratio > 0.2 {
+                        "supporting".to_string()
+                    } else {
+                        "extra".to_string()
+                    }
                 } else {
                     String::new()
                 };
-                nodes.push(GraphNode { id: n.id, name: n.name, label: n.label.as_str().to_string(), group: group.to_string(), props: n.properties.inner, status });
+                nodes.push(GraphNode {
+                    id: n.id,
+                    name: n.name,
+                    label: n.label.as_str().to_string(),
+                    group: group.to_string(),
+                    props: n.properties.inner,
+                    status,
+                });
             }
         }
     }
     let mut links = Vec::new();
     if let Ok(edges) = store.find_all_edges(project) {
-        for e in edges { links.push(GraphLink { source: e.source_id, target: e.target_id, edge_type: e.edge_type.as_str().to_string() }); }
+        for e in edges {
+            links.push(GraphLink {
+                source: e.source_id,
+                target: e.target_id,
+                edge_type: e.edge_type.as_str().to_string(),
+            });
+        }
     }
     Json(GraphData { nodes, links })
 }
 
 async fn projects_handler(db_path: Arc<String>) -> Json<Vec<String>> {
-    let store = match Store::open(db_path.as_str()) { Ok(s) => s, Err(_) => return Json(vec![]) };
+    let store = match Store::open(db_path.as_str()) {
+        Ok(s) => s,
+        Err(_) => return Json(vec![]),
+    };
     Json(store.list_projects().unwrap_or_default())
 }
 
 /// 统计 API：计算项目中的各类统计数据
-async fn stats_handler(Query(params): Query<ProjectParam>, db_path: Arc<String>) -> Json<StatsResponse> {
+async fn stats_handler(
+    Query(params): Query<ProjectParam>,
+    db_path: Arc<String>,
+) -> Json<StatsResponse> {
     let project = params.project.as_deref().unwrap_or("default");
-    let store = match Store::open(db_path.as_str()) { Ok(s) => s, Err(_) => return Json(StatsResponse {
-        summary: SummaryStats { total_nodes: 0, total_edges: 0, node_types: vec![], edge_types: vec![] },
-        character_appearances: vec![], chapter_stats: vec![],
-    })};
+    let store = match Store::open(db_path.as_str()) {
+        Ok(s) => s,
+        Err(_) => {
+            return Json(StatsResponse {
+                summary: SummaryStats {
+                    total_nodes: 0,
+                    total_edges: 0,
+                    node_types: vec![],
+                    edge_types: vec![],
+                },
+                character_appearances: vec![],
+                chapter_stats: vec![],
+            })
+        }
+    };
 
     // 汇总：节点/边总数
-    let total_nodes = store.conn.query_row("SELECT COUNT(*) FROM nodes WHERE project = ?1",
-        rusqlite::params![project], |r| r.get::<_, i64>(0)).unwrap_or(0);
-    let total_edges = store.conn.query_row("SELECT COUNT(*) FROM edges WHERE project = ?1",
-        rusqlite::params![project], |r| r.get::<_, i64>(0)).unwrap_or(0);
+    let total_nodes = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM nodes WHERE project = ?1",
+            rusqlite::params![project],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0);
+    let total_edges = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM edges WHERE project = ?1",
+            rusqlite::params![project],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0);
 
     // 节点类型分布
     let mut node_types = Vec::new();
@@ -305,28 +428,50 @@ async fn stats_handler(Query(params): Query<ProjectParam>, db_path: Arc<String>)
                           WHERE e.target_id = n.id AND e.type = 'APPEARS_IN'), 0) as char_cnt
          FROM nodes n
          WHERE n.project = ?1 AND n.label = 'Chapter'
-         ORDER BY n.id"
+         ORDER BY n.id",
     ) {
         if let Ok(rows) = stmt.query_map(rusqlite::params![project], |r| {
             Ok(ChapterStat {
-                id: r.get::<_, i64>(0)?, name: r.get::<_, String>(1)?,
-                edge_count: r.get::<_, i64>(2)?, character_count: r.get::<_, i64>(3)?,
+                id: r.get::<_, i64>(0)?,
+                name: r.get::<_, String>(1)?,
+                edge_count: r.get::<_, i64>(2)?,
+                character_count: r.get::<_, i64>(3)?,
             })
         }) {
-            for row in rows.flatten() { chapter_stats.push(row); }
+            for row in rows.flatten() {
+                chapter_stats.push(row);
+            }
         }
     }
 
     Json(StatsResponse {
-        summary: SummaryStats { total_nodes, total_edges, node_types, edge_types },
-        character_appearances, chapter_stats,
+        summary: SummaryStats {
+            total_nodes,
+            total_edges,
+            node_types,
+            edge_types,
+        },
+        character_appearances,
+        chapter_stats,
     })
 }
 
 /// 图查询 API：搜索节点名 + 返回关联关系
-async fn query_handler(Query(params): Query<QueryParam>, db_path: Arc<String>) -> Json<QueryResult> {
+async fn query_handler(
+    Query(params): Query<QueryParam>,
+    db_path: Arc<String>,
+) -> Json<QueryResult> {
     let project = params.project.as_deref().unwrap_or("default");
-    let store = match Store::open(db_path.as_str()) { Ok(s) => s, Err(_) => return Json(QueryResult { nodes: vec![], links: vec![], summary: String::new() }) };
+    let store = match Store::open(db_path.as_str()) {
+        Ok(s) => s,
+        Err(_) => {
+            return Json(QueryResult {
+                nodes: vec![],
+                links: vec![],
+                summary: String::new(),
+            })
+        }
+    };
 
     let mut nodes: Vec<GraphNode> = Vec::new();
     let mut links: Vec<GraphLink> = Vec::new();
@@ -397,13 +542,23 @@ async fn query_handler(Query(params): Query<QueryParam>, db_path: Arc<String>) -
         summary = "请输入角色名".to_string();
     }
 
-    Json(QueryResult { nodes, links, summary })
+    Json(QueryResult {
+        nodes,
+        links,
+        summary,
+    })
 }
 
 /// 时间线 API：按章节和时间线事件排序
-async fn timeline_handler(Query(params): Query<TimelineParam>, db_path: Arc<String>) -> Json<Vec<TimelineEvent>> {
+async fn timeline_handler(
+    Query(params): Query<TimelineParam>,
+    db_path: Arc<String>,
+) -> Json<Vec<TimelineEvent>> {
     let project = params.project.as_deref().unwrap_or("default");
-    let store = match Store::open(db_path.as_str()) { Ok(s) => s, Err(_) => return Json(vec![]) };
+    let store = match Store::open(db_path.as_str()) {
+        Ok(s) => s,
+        Err(_) => return Json(vec![]),
+    };
 
     let mut events = Vec::new();
 
@@ -411,7 +566,9 @@ async fn timeline_handler(Query(params): Query<TimelineParam>, db_path: Arc<Stri
     let char_names: std::collections::HashMap<i64, String> = {
         let mut m = std::collections::HashMap::new();
         if let Ok(chars) = store.find_nodes_by_label(project, crate::models::NodeLabel::Character) {
-            for c in chars { m.insert(c.id, c.name); }
+            for c in chars {
+                m.insert(c.id, c.name);
+            }
         }
         m
     };
@@ -419,10 +576,14 @@ async fn timeline_handler(Query(params): Query<TimelineParam>, db_path: Arc<Stri
     if let Ok(mut stmt) = store.conn.prepare(
         "SELECT id, name, label FROM nodes \
          WHERE project = ?1 AND label IN ('Chapter','Scene','Timeline') \
-         ORDER BY id"
+         ORDER BY id",
     ) {
         if let Ok(rows) = stmt.query_map(rusqlite::params![project], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         }) {
             for row in rows.flatten() {
                 let (id, name, label) = row;
@@ -431,13 +592,25 @@ async fn timeline_handler(Query(params): Query<TimelineParam>, db_path: Arc<Stri
                 if let Ok(edges) = store.find_edges_for_node(id) {
                     rel_count = edges.len() as i64;
                     for e in &edges {
-                        let other_id = if e.source_id == id { e.target_id } else { e.source_id };
+                        let other_id = if e.source_id == id {
+                            e.target_id
+                        } else {
+                            e.source_id
+                        };
                         if let Some(cname) = char_names.get(&other_id) {
-                            if !chars.contains(cname) { chars.push(cname.clone()); }
+                            if !chars.contains(cname) {
+                                chars.push(cname.clone());
+                            }
                         }
                     }
                 }
-                events.push(TimelineEvent { id, title: name, label, chars, rel_count });
+                events.push(TimelineEvent {
+                    id,
+                    title: name,
+                    label,
+                    chars,
+                    rel_count,
+                });
             }
         }
     }
@@ -464,23 +637,51 @@ struct TraceInfo {
 }
 
 /// Traces API：获取索引历史记录
-async fn traces_handler(Query(params): Query<ProjectParam>, db_path: Arc<String>) -> Json<TracesResponse> {
+async fn traces_handler(
+    Query(params): Query<ProjectParam>,
+    db_path: Arc<String>,
+) -> Json<TracesResponse> {
     let project = params.project.as_deref().unwrap_or("default");
     let store = match Store::open(db_path.as_str()) {
-        Ok(s) => s, Err(_) => return Json(TracesResponse { latest: None, recent: vec![] }),
+        Ok(s) => s,
+        Err(_) => {
+            return Json(TracesResponse {
+                latest: None,
+                recent: vec![],
+            })
+        }
     };
 
-    let latest = store.get_latest_trace(project).ok().flatten().map(|t| TraceInfo {
-        id: t.id.unwrap_or(0), started_at: t.started_at, duration_ms: t.duration_ms,
-        files_scanned: t.files_scanned, files_changed: t.files_changed,
-        nodes_total: t.nodes_total, edges_total: t.edges_total, mode: t.mode,
-    });
+    let latest = store
+        .get_latest_trace(project)
+        .ok()
+        .flatten()
+        .map(|t| TraceInfo {
+            id: t.id.unwrap_or(0),
+            started_at: t.started_at,
+            duration_ms: t.duration_ms,
+            files_scanned: t.files_scanned,
+            files_changed: t.files_changed,
+            nodes_total: t.nodes_total,
+            edges_total: t.edges_total,
+            mode: t.mode,
+        });
 
-    let recent = store.get_recent_traces(project, 10).unwrap_or_default().into_iter().map(|t| TraceInfo {
-        id: t.id.unwrap_or(0), started_at: t.started_at, duration_ms: t.duration_ms,
-        files_scanned: t.files_scanned, files_changed: t.files_changed,
-        nodes_total: t.nodes_total, edges_total: t.edges_total, mode: t.mode,
-    }).collect();
+    let recent = store
+        .get_recent_traces(project, 10)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| TraceInfo {
+            id: t.id.unwrap_or(0),
+            started_at: t.started_at,
+            duration_ms: t.duration_ms,
+            files_scanned: t.files_scanned,
+            files_changed: t.files_changed,
+            nodes_total: t.nodes_total,
+            edges_total: t.edges_total,
+            mode: t.mode,
+        })
+        .collect();
 
     Json(TracesResponse { latest, recent })
 }
@@ -493,12 +694,22 @@ async fn traces_handler(Query(params): Query<ProjectParam>, db_path: Arc<String>
 /// connections | 输入节点名，查出它连接的所有节点和边
 /// shared | 输入章节名，查出该章所有角色
 /// appears_in | 输入角色名，查出它出现的所有章节
-async fn graph_query_handler(params: GraphQueryRequest, db_path: Arc<String>) -> Json<GraphQueryResponse> {
+async fn graph_query_handler(
+    params: GraphQueryRequest,
+    db_path: Arc<String>,
+    semantic: Arc<SemanticSearch>,
+) -> Json<GraphQueryResponse> {
     let project = params.project.as_deref().unwrap_or("default");
     let store = match Store::open(db_path.as_str()) {
-        Ok(s) => s, Err(_) => return Json(GraphQueryResponse {
-            nodes: vec![], edges: vec![], summary: "数据库打开失败".to_string(), mode: params.mode.clone(),
-        }),
+        Ok(s) => s,
+        Err(_) => {
+            return Json(GraphQueryResponse {
+                nodes: vec![],
+                edges: vec![],
+                summary: "数据库打开失败".to_string(),
+                mode: params.mode.clone(),
+            })
+        }
     };
 
     let limit = params.limit.unwrap_or(50).min(100);
@@ -507,6 +718,60 @@ async fn graph_query_handler(params: GraphQueryRequest, db_path: Arc<String>) ->
     let mut summary = String::new();
 
     match params.mode.as_str() {
+        // ════════════ Mode 0: Milvus 语义检索 ════════════
+        "semantic" => {
+            let query = params.name.as_deref().unwrap_or("").trim().to_string();
+            if query.is_empty() {
+                summary = "请输入自然语言查询，例如「性格孤高、结局悲惨的女性角色」".to_string();
+            } else {
+                let project_owned = project.to_string();
+                let query_owned = query.clone();
+                let search = semantic.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    search.search(&project_owned, &query_owned, None, None, limit)
+                })
+                .await;
+
+                match result {
+                    Ok(Ok(hits)) if !hits.is_empty() => {
+                        let scores: HashMap<i64, f64> =
+                            hits.iter().map(|hit| (hit.node_id, hit.score)).collect();
+                        let ids: Vec<i64> = hits.iter().map(|hit| hit.node_id).collect();
+                        if let Ok(mut db_nodes) = store.find_nodes_by_ids(project, &ids) {
+                            // SQLite 按名字排序；语义结果必须按相似度降序展示。
+                            db_nodes.sort_by(|a, b| {
+                                let sa = scores.get(&a.id).copied().unwrap_or(0.0);
+                                let sb = scores.get(&b.id).copied().unwrap_or(0.0);
+                                sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                            for node in db_nodes {
+                                let score = scores.get(&node.id).copied().unwrap_or(0.0);
+                                nodes.push(GraphNode {
+                                    id: node.id,
+                                    name: node.name.clone(),
+                                    label: node.label.as_str().to_string(),
+                                    group: label_to_group(node.label.as_str()),
+                                    props: node.properties.inner.clone(),
+                                    status: format!("{:.3}", score),
+                                });
+                            }
+                        }
+                        summary = format!("语义搜索「{}」: {} 个结果（Milvus）", query, hits.len());
+                    }
+                    Ok(Ok(_)) => {
+                        summary = format!("没有找到与「{}」语义相近的节点", query);
+                    }
+                    Ok(Err(e)) => {
+                        summary = format!(
+                            "语义检索失败: {e:#}\n请确认 Milvus 已启动：docker compose -f docker-compose.milvus.yml up -d\n首次使用需要设置 QWEN_API_KEY（可用 milvus-status 检查配置）"
+                        );
+                    }
+                    Err(e) => {
+                        summary = format!("语义检索任务失败: {e}");
+                    }
+                }
+            }
+        }
         // ════════════ Mode 1: 按标签+名字搜节点 ════════════
         "find" => {
             let default_labels = vec!["Character".to_string()];
@@ -516,29 +781,40 @@ async fn graph_query_handler(params: GraphQueryRequest, db_path: Arc<String>) ->
             let label_count = labels.len();
 
             // 动态 SQL：label IN (?2, ?3, ...)，name LIKE ?N，LIMIT ?M
-            let label_holders: Vec<String> = (0..label_count).map(|i| format!("?{}", i + 2)).collect();
+            let label_holders: Vec<String> =
+                (0..label_count).map(|i| format!("?{}", i + 2)).collect();
             let name_idx = 2 + label_count;
             let limit_idx = name_idx + 1;
             let sql = format!(
                 "SELECT id, name, label FROM nodes \
                  WHERE project = ?1 AND label IN ({}) AND name LIKE ?{} \
                  ORDER BY name LIMIT ?{}",
-                label_holders.join(","), name_idx, limit_idx,
+                label_holders.join(","),
+                name_idx,
+                limit_idx,
             );
 
             let mut p: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(project.to_string())];
-            for l in labels { p.push(Box::new(l.clone())); }
+            for l in labels {
+                p.push(Box::new(l.clone()));
+            }
             p.push(Box::new(pattern));
             p.push(Box::new(limit as i64));
             let refs: Vec<&dyn rusqlite::types::ToSql> = p.iter().map(|x| x.as_ref()).collect();
 
             if let Ok(mut stmt) = store.conn.prepare(&sql) {
                 if let Ok(rows) = stmt.query_map(refs.as_slice(), |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
                 }) {
                     for row in rows.flatten() {
                         nodes.push(GraphNode {
-                            id: row.0, name: row.1, label: row.2.clone(),
+                            id: row.0,
+                            name: row.1,
+                            label: row.2.clone(),
                             group: label_to_group(&row.2),
                             props: serde_json::Value::Object(Default::default()),
                             status: String::new(),
@@ -568,15 +844,21 @@ async fn graph_query_handler(params: GraphQueryRequest, db_path: Arc<String>) ->
                 // 找到匹配的节点
                 if let Ok(mut stmt) = store.conn.prepare(
                     "SELECT id, name, label FROM nodes \
-                     WHERE project = ?1 AND name LIKE ?2 ORDER BY name LIMIT 10"
+                     WHERE project = ?1 AND name LIKE ?2 ORDER BY name LIMIT 10",
                 ) {
                     if let Ok(rows) = stmt.query_map(rusqlite::params![project, pattern], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
                     }) {
                         for row in rows.flatten() {
                             let (id, name, label) = row;
                             nodes.push(GraphNode {
-                                id, name: name.clone(), label: label.clone(),
+                                id,
+                                name: name.clone(),
+                                label: label.clone(),
                                 group: label_to_group(&label),
                                 props: serde_json::Value::Object(Default::default()),
                                 status: String::new(),
@@ -588,27 +870,43 @@ async fn graph_query_handler(params: GraphQueryRequest, db_path: Arc<String>) ->
                         } else {
                             // 找到所有匹配节点的关联边
                             let ids: Vec<i64> = nodes.iter().map(|n| n.id).collect();
-                            let placeholders: Vec<String> = ids.iter().enumerate()
-                                .map(|(i, _)| format!("?{}", i + 2)).collect();
+                            let placeholders: Vec<String> = ids
+                                .iter()
+                                .enumerate()
+                                .map(|(i, _)| format!("?{}", i + 2))
+                                .collect();
                             let sql = format!(
                                 "SELECT e.source_id, e.target_id, e.type FROM edges e \
                                  WHERE e.project = ?1 AND (e.source_id IN ({}) OR e.target_id IN ({})) \
                                  LIMIT ?{}",
                                 placeholders.join(","), placeholders.join(","), ids.len() + 2,
                             );
-                            let mut p: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(project.to_string())];
-                            let mut id_map: std::collections::HashSet<i64> = std::collections::HashSet::new();
-                            for id in &ids { p.push(Box::new(*id)); }
+                            let mut p: Vec<Box<dyn rusqlite::types::ToSql>> =
+                                vec![Box::new(project.to_string())];
+                            let mut id_map: std::collections::HashSet<i64> =
+                                std::collections::HashSet::new();
+                            for id in &ids {
+                                p.push(Box::new(*id));
+                            }
                             p.push(Box::new(limit as i64));
-                            let refs: Vec<&dyn rusqlite::types::ToSql> = p.iter().map(|x| x.as_ref()).collect();
+                            let refs: Vec<&dyn rusqlite::types::ToSql> =
+                                p.iter().map(|x| x.as_ref()).collect();
 
                             if let Ok(mut stmt) = store.conn.prepare(&sql) {
                                 if let Ok(rows) = stmt.query_map(refs.as_slice(), |r| {
-                                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+                                    Ok((
+                                        r.get::<_, i64>(0)?,
+                                        r.get::<_, i64>(1)?,
+                                        r.get::<_, String>(2)?,
+                                    ))
                                 }) {
                                     for row in rows.flatten() {
                                         let (src, tgt, etype) = row;
-                                        edges.push(GraphLink { source: src, target: tgt, edge_type: etype });
+                                        edges.push(GraphLink {
+                                            source: src,
+                                            target: tgt,
+                                            edge_type: etype,
+                                        });
                                         id_map.insert(src);
                                         id_map.insert(tgt);
                                     }
@@ -620,7 +918,9 @@ async fn graph_query_handler(params: GraphQueryRequest, db_path: Arc<String>) ->
                                 if !ids.contains(eid) {
                                     if let Ok(Some(n)) = store.find_node_by_id(*eid) {
                                         nodes.push(GraphNode {
-                                            id: n.id, name: n.name, label: n.label.as_str().to_string(),
+                                            id: n.id,
+                                            name: n.name,
+                                            label: n.label.as_str().to_string(),
                                             group: label_to_group(n.label.as_str()),
                                             props: serde_json::Value::Object(Default::default()),
                                             status: String::new(),
@@ -629,8 +929,12 @@ async fn graph_query_handler(params: GraphQueryRequest, db_path: Arc<String>) ->
                                 }
                             }
 
-                            summary = format!("「{}」关联了 {} 个节点（{} 条边）",
-                                node_name, id_map.len() - ids.len(), edges.len());
+                            summary = format!(
+                                "「{}」关联了 {} 个节点（{} 条边）",
+                                node_name,
+                                id_map.len() - ids.len(),
+                                edges.len()
+                            );
                         }
                     }
                 }
@@ -724,7 +1028,7 @@ async fn graph_query_handler(params: GraphQueryRequest, db_path: Arc<String>) ->
                 if let Ok(mut stmt) = store.conn.prepare(
                     "SELECT id, name FROM nodes \
                      WHERE project = ?1 AND name LIKE ?2 AND label = 'Character' \
-                     LIMIT 5"
+                     LIMIT 5",
                 ) {
                     if let Ok(rows) = stmt.query_map(rusqlite::params![project, pattern], |r| {
                         Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
@@ -735,7 +1039,9 @@ async fn graph_query_handler(params: GraphQueryRequest, db_path: Arc<String>) ->
                         } else {
                             for (id, name) in &char_ids {
                                 nodes.push(GraphNode {
-                                    id: *id, name: name.clone(), label: "Character".to_string(),
+                                    id: *id,
+                                    name: name.clone(),
+                                    label: "Character".to_string(),
                                     group: "character".to_string(),
                                     props: serde_json::Value::Object(Default::default()),
                                     status: String::new(),
@@ -743,8 +1049,11 @@ async fn graph_query_handler(params: GraphQueryRequest, db_path: Arc<String>) ->
                             }
 
                             let ids: Vec<i64> = char_ids.iter().map(|(id, _)| *id).collect();
-                            let placeholders: Vec<String> = ids.iter().enumerate()
-                                .map(|(i, _)| format!("?{}", i + 2)).collect();
+                            let placeholders: Vec<String> = ids
+                                .iter()
+                                .enumerate()
+                                .map(|(i, _)| format!("?{}", i + 2))
+                                .collect();
                             let sql = format!(
                                 "SELECT DISTINCT e.target_id, n.name, n.label \
                                  FROM edges e JOIN nodes n ON e.target_id = n.id \
@@ -754,31 +1063,49 @@ async fn graph_query_handler(params: GraphQueryRequest, db_path: Arc<String>) ->
                                 placeholders.join(","), ids.len() + 2,
                             );
 
-                            let mut p: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(project.to_string())];
-                            for id in &ids { p.push(Box::new(*id)); }
+                            let mut p: Vec<Box<dyn rusqlite::types::ToSql>> =
+                                vec![Box::new(project.to_string())];
+                            for id in &ids {
+                                p.push(Box::new(*id));
+                            }
                             p.push(Box::new(limit as i64));
-                            let refs: Vec<&dyn rusqlite::types::ToSql> = p.iter().map(|x| x.as_ref()).collect();
+                            let refs: Vec<&dyn rusqlite::types::ToSql> =
+                                p.iter().map(|x| x.as_ref()).collect();
 
                             if let Ok(mut stmt) = store.conn.prepare(&sql) {
                                 if let Ok(rows) = stmt.query_map(refs.as_slice(), |r| {
-                                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                                    Ok((
+                                        r.get::<_, i64>(0)?,
+                                        r.get::<_, String>(1)?,
+                                        r.get::<_, String>(2)?,
+                                    ))
                                 }) {
                                     for row in rows.flatten() {
                                         let (ch_id, ch_name, ch_label) = row;
                                         nodes.push(GraphNode {
-                                            id: ch_id, name: ch_name, label: ch_label,
+                                            id: ch_id,
+                                            name: ch_name,
+                                            label: ch_label,
                                             group: "file".to_string(),
                                             props: serde_json::Value::Object(Default::default()),
                                             status: String::new(),
                                         });
                                         for src_id in &ids {
-                                            edges.push(GraphLink { source: *src_id, target: ch_id, edge_type: "APPEARS_IN".to_string() });
+                                            edges.push(GraphLink {
+                                                source: *src_id,
+                                                target: ch_id,
+                                                edge_type: "APPEARS_IN".to_string(),
+                                            });
                                         }
                                     }
                                 }
                             }
 
-                            let char_label = char_ids.iter().map(|(_, n)| n.as_str()).collect::<Vec<&str>>().join("、");
+                            let char_label = char_ids
+                                .iter()
+                                .map(|(_, n)| n.as_str())
+                                .collect::<Vec<&str>>()
+                                .join("、");
                             summary = format!("「{}」出场于 {} 个章节", char_label, edges.len());
                         }
                     }
@@ -787,14 +1114,24 @@ async fn graph_query_handler(params: GraphQueryRequest, db_path: Arc<String>) ->
         }
 
         _ => {
-            summary = format!("未知查询模式: {}（支持: find/connections/shared/appears_in）", params.mode);
+            summary = format!(
+                "未知查询模式: {}（支持: find/connections/shared/appears_in）",
+                params.mode
+            );
         }
     }
 
-    Json(GraphQueryResponse { nodes, edges, summary, mode: params.mode })
+    Json(GraphQueryResponse {
+        nodes,
+        edges,
+        summary,
+        mode: params.mode,
+    })
 }
 
-async fn index_html() -> Html<&'static str> { Html(HTML_PAGE) }
+async fn index_html() -> Html<&'static str> {
+    Html(HTML_PAGE)
+}
 
 const HTML_PAGE: &str = r###"<!DOCTYPE html>
 <html lang="zh-CN">
@@ -998,6 +1335,7 @@ svg.graph { width:100%; height:100%; display:block; }
       <button class="qm-btn" data-mode="connections" onclick="setQMode('connections')" style="flex:1;padding:4px 0;border:1px solid var(--border);border-radius:6px;background:var(--bg-card);color:var(--fg-dim);font-size:10px;cursor:pointer;transition:all 0.15s;text-align:center;">🔗 关联</button>
       <button class="qm-btn" data-mode="shared" onclick="setQMode('shared')" style="flex:1;padding:4px 0;border:1px solid var(--border);border-radius:6px;background:var(--bg-card);color:var(--fg-dim);font-size:10px;cursor:pointer;transition:all 0.15s;text-align:center;">👥 同场</button>
       <button class="qm-btn" data-mode="appears_in" onclick="setQMode('appears_in')" style="flex:1;padding:4px 0;border:1px solid var(--border);border-radius:6px;background:var(--bg-card);color:var(--fg-dim);font-size:10px;cursor:pointer;transition:all 0.15s;text-align:center;">📖 出场</button>
+      <button class="qm-btn" data-mode="semantic" onclick="setQMode('semantic')" style="flex:1;padding:4px 0;border:1px solid var(--border);border-radius:6px;background:var(--bg-card);color:var(--fg-dim);font-size:10px;cursor:pointer;transition:all 0.15s;text-align:center;">🧠 语义</button>
     </div>
     <!-- 标签过滤（仅 find 模式显示） -->
     <div id="qlabel-row" style="margin-bottom:6px;">
@@ -1359,9 +1697,10 @@ function setQMode(mode) {
     connections: '输入节点名，查看它关联的所有节点和边',
     shared: '输入章节名，查看该章所有登场角色',
     appears_in: '输入角色名，查看它出现在哪些章节',
+    semantic: '输入自然语言描述，用 Milvus 向量检索语义相近的节点',
   };
   document.getElementById('query-mode-hint').textContent = hints[mode] || '';
-  const ph = { find: '输入搜索关键词...', connections: '输入角色/地点名...', shared: '输入章节名...', appears_in: '输入角色名...' };
+  const ph = { find: '输入搜索关键词...', connections: '输入角色/地点名...', shared: '输入章节名...', appears_in: '输入角色名...', semantic: '例如：性格孤高、结局悲惨的女性角色...' };
   document.getElementById('query-input').placeholder = ph[mode] || '输入关键词...';
 }
 
@@ -1414,6 +1753,11 @@ async function doQuery() {
       // 搜节点：列表展示
       uniqueNodes.forEach(n => {
         html += `<div class="q-item">${nodeDot(n.group)}<span class="qn">${esc(n.name)}</span><span class="ql">${esc(n.label)}</span></div>`;
+      });
+    } else if (currentQMode === 'semantic') {
+      // 语义检索：展示相似度
+      uniqueNodes.forEach(n => {
+        html += `<div class="q-item">${nodeDot(n.group)}<span class="qn">${esc(n.name)}</span><span class="ql">${esc(n.label)} · ${esc(n.status || '')}</span></div>`;
       });
     } else if (currentQMode === 'connections') {
       // 关联：主节点高亮 + 关联列表

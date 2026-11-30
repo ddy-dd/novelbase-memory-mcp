@@ -81,6 +81,8 @@ pub enum Commands {
         #[command(subcommand)]
         action: Option<ConfigAction>,
     },
+    /// 查看 Milvus 连接、集合和向量数量
+    MilvusStatus,
 }
 
 // ============================================================
@@ -121,7 +123,7 @@ pub enum CliCommand {
     },
     /// 搜索图谱（关键词可选，不指定则按 --label 列出所有）
     Search {
-        /// 搜索关键词（模糊匹配）
+        /// 搜索关键词（模糊匹配）；--semantic 时是自然语言查询
         query: Option<String>,
         /// 节点标签过滤
         #[arg(long)]
@@ -129,6 +131,15 @@ pub enum CliCommand {
         /// 项目
         #[arg(long)]
         project: Option<String>,
+        /// 使用 Milvus 语义检索（而不是 FTS5 关键词检索）
+        #[arg(long)]
+        semantic: bool,
+        /// 来源过滤（original / continuation），仅语义检索使用
+        #[arg(long)]
+        source: Option<String>,
+        /// 返回数量（默认 20）
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
     },
     /// 导入小说文件
     Import {
@@ -140,6 +151,18 @@ pub enum CliCommand {
         /// 来源标记（如 "original" 原著、"continuation" 续写）
         #[arg(long)]
         source: Option<String>,
+        /// 跳过 embedding / Milvus 向量写入（只导入图结构）
+        #[arg(long)]
+        no_embed: bool,
+    },
+    /// 从 SQLite 全量重建 Milvus 向量（Milvus 数据丢失或换模型后使用）
+    Vectorize {
+        /// 项目名；不指定则处理所有项目
+        #[arg(long)]
+        project: Option<String>,
+        /// 先删除项目已有向量再重建
+        #[arg(long)]
+        rebuild: bool,
     },
 }
 

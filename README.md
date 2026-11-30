@@ -1,8 +1,10 @@
 # novelbase-memory-mcp
 
-小说创作知识图谱 MCP 服务器。基于知识图谱 + 向量语义搜索，为原创或续写小说提供**结构化的人物管理、情节追踪、伏笔管理和语义搜索**能力。
+小说创作知识图谱 MCP 服务器。基于知识图谱 + Milvus 向量语义搜索，为原创或续写小说提供**结构化的人物管理、情节追踪、伏笔管理和语义搜索**能力。
 
 > 受 [codebase-memory-mcp](https://github.com/DeusData/codebase-memory-mcp) 启发，将代码知识图谱的架构模式应用于小说创作领域。
+
+**架构一句话**：SQLite 存图结构、属性和原文溯源；阿里云百炼 `qwen3.7-text-embedding-flash` 生成 1024 维语义向量，Milvus（Docker 中运行）提供 HNSW 检索；MCP / CLI / Web UI 共用同一套服务。详细设计见 [docs/milvus.md](docs/milvus.md)。
 
 ![Web UI 截图](docs/ui-screenshot.png)
 
@@ -27,15 +29,16 @@
 ### 🔍 搜索
 | 搜索方式 | 引擎 | 说明 |
 |---------|------|------|
-| 关键词搜索 | FTS5 + unicode61 | 直接匹配节点名称/内容 |
-| 语义搜索 | fastembed + int8 量化 | 按"意思"搜索，512 维向量余弦相似度 |
-| 标签筛选 | SQL 过滤 | 按角色/地点/场景等类型过滤 |
+| 关键词搜索 | SQLite FTS5 + unicode61 | 直接匹配节点名称/内容 |
+| 语义搜索 | **Milvus 3.x（Docker）+ HNSW/COSINE** | 自然语言查询，阿里云百炼 `qwen3.7-text-embedding-flash` 生成 1024 维向量 |
+| 标签/来源筛选 | Milvus scalar filter | 按角色/地点/场景等类型、原著/续写来源过滤 |
+| 关系遍历 | SQLite 图查询 | 沿 11 种关系边查询关联节点 |
 
 ### 🖥️ 交互方式
 | 方式 | 说明 |
 |------|------|
 | **MCP 服务器** | stdin/stdout JSON-RPC 2.0，任何语言可集成 |
-| **CLI 命令** | 8 个子命令，支持命令行操作 |
+| **CLI 命令** | 命令行导入/检索/向量重建/Milvus 状态检查 |
 | **Web UI** | D3.js 力导向图可视化 |
 
 ---
@@ -46,22 +49,42 @@
 # 1. 安装 Rust
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
-# 2. 编译
+# 2. 启动 Milvus（Docker，首次会拉取镜像并等待约 1 分钟）
+docker compose -f docker-compose.milvus.yml up -d
+curl -f http://localhost:9091/healthz   # 返回 OK 后再继续
+
+# 3. 配置阿里云百炼 Embedding（Key 和 URL 由你填写）
+cp .env.example .env
+# 编辑 .env，填写：
+#   QWEN_API_KEY=你的 Key
+#   QWEN_EMBEDDING_URL=你的 Embedding 接口完整地址
+# 程序启动时会自动读取 .env；也可以直接用环境变量覆盖。
+
+# 4. 编译
 git clone <仓库地址>
 cd novelbase-memory-mcp
 cargo build --release
 
-# 3. 初始化项目并导入小说
+# 5. 初始化项目并导入小说（自动生成向量并写入 Milvus）
 cargo run --release -- init 红楼梦
 cargo run --release -- cli import ./小说稿件/ --project 红楼梦 --source original
 
-# 4. 启动 MCP 服务器
+# 6. 语义检索自测
+cargo run --release -- cli search "性格孤高、结局悲惨的女性角色" \
+  --project 红楼梦 --semantic --limit 10
+
+# 7. 启动 MCP 服务器
 cargo run --release -- server
 
 # 或者启动 Web UI
 cargo run --release -- ui --port 8080
 # 浏览器打开 http://localhost:8080/
 ```
+
+> 默认走 DashScope OpenAI 兼容接口：
+> `https://dashscope.aliyuncs.com/compatible-mode/v1/embeddings`。
+> 如果使用其他工作空间/地域，把 `QWEN_EMBEDDING_URL` 换成控制台给出的完整地址即可。
+> 没有配置 Key 时仍可导入图结构（`--no-embed`），之后设置 Key 再运行 `cli vectorize` 补向量。
 
 ---
 
@@ -70,6 +93,8 @@ cargo run --release -- ui --port 8080
 MCP（Model Context Protocol）基于 stdin/stdout 的 JSON-RPC 2.0 协议。任何语言只要可以启动子进程并读写标准输入/输出即可集成。
 
 ### 工具参考
+
+完整工具列表共 18 个（写入、查询、写作上下文、语义检索、配置）。以下是最常用的几个。
 
 #### `add_character`
 
@@ -115,6 +140,23 @@ MCP（Model Context Protocol）基于 stdin/stdout 的 JSON-RPC 2.0 协议。任
 
 ```json
 {"method":"tools/call","params":{"name":"search_graph","arguments":{"project":"红楼梦","label":"character"}}}
+```
+
+#### `semantic_search`
+
+用 Milvus 向量检索按语义搜索节点。输入自然语言，而不是关键词。
+
+- **参数**：`project`, `query`, `label`（可选）、`source`（可选，`original`/`continuation`）、`limit`（默认 10）
+- **返回**：按相似度排序的节点 + 分数 + 角色画像字段
+- **依赖**：Milvus 已启动，且导入时生成了向量（或运行过 `cli vectorize`）
+
+```json
+{"method":"tools/call","params":{"name":"semantic_search","arguments":{
+  "project":"红楼梦",
+  "query":"性格孤高、结局悲惨的女性角色",
+  "label":"character",
+  "limit":10
+}}}
 ```
 
 ### 协议流程
@@ -241,21 +283,41 @@ fmt.Println(response)
 | `cli add-character <角色名> --project <项目>` | 添加角色 |
 | `cli add-relationship <A> <B> --type <类型> --project <项目>` | 添加关系 |
 | `cli list-characters <项目>` | 列出角色 |
-| `cli search <关键词> --project <项目>` | 搜索（FTS5 + 语义） |
-| `cli import <路径> --project <项目> --source <标记>` | 导入小说文件 |
+| `cli search <关键词> --project <项目>` | 关键词搜索（FTS5） |
+| `cli search "<自然语言>" --project <项目> --semantic` | Milvus 语义检索 |
+| `cli import <路径> --project <项目> --source <标记>` | 导入小说文件（同时写入 Milvus 向量） |
+| `cli import ... --no-embed` | 只导入图结构，跳过 embedding / Milvus |
+| `cli vectorize --project <项目> [--rebuild]` | 从 SQLite 全量重建 Milvus 向量 |
+| `milvus-status` | 查看 Milvus 连接、集合、向量数量 |
 | `config` | 配置管理 |
 
 ### 小说导入
 
 ```bash
-# 原著导入
+# 原著导入（自动生成向量并写入 Milvus）
 novelbase cli import ./chapters/ --project 三国演义 --source original
 
 # 续写导入（新文件单独目录）
 novelbase cli import ./续写/ --project 三国演义 --source continuation
+
+# 只导入图结构（Milvus 未启动 / 暂时不需要语义检索）
+novelbase cli import ./chapters/ --project 三国演义 --no-embed
+
+# Milvus 数据丢失、换机器或换模型后，从 SQLite 重建
+novelbase cli vectorize --project 三国演义 --rebuild
 ```
 
-`--source` 标记用于区分原著和续写，可在数据库中按来源过滤查询。
+`--source` 标记用于区分原著和续写，会写入 Milvus 的 `source` 字段，可按来源过滤语义检索。
+
+### 语义检索
+
+```bash
+novelbase cli search "性格孤高、结局悲惨的女性角色" \
+  --project 红楼梦 --semantic --label character --limit 10
+
+novelbase cli search "大观园里的宴会" \
+  --project 红楼梦 --semantic --source original
+```
 
 ---
 
@@ -348,34 +410,48 @@ novelbase cli import ./续写/ --project 三国演义 --source continuation
 
 ---
 
-## 数据库结构
+## 存储结构
+
+### SQLite（图结构 + 原文溯源）
 
 | 表 | 用途 |
 |----|------|
 | `projects` | 小说项目 |
-| `nodes` | 所有节点（角色/地点/场景等） |
-| `edges` | 节点间关系边 |
-| `node_vectors` | 语义向量（int8 量化，512 维） |
-| `token_vectors` | 关键词 enriched 向量 |
-| `nodes_fts` | FTS5 全文搜索索引 |
+| `nodes` | 所有节点（角色/地点/场景等）及属性 |
+| `edges` | 节点间 11 种关系边 |
+| `nodes_fts` | FTS5 关键词检索索引 |
 | `file_hashes` | 文件哈希（增量导入） |
+| `traces` | 每次索引的耗时/文件数/节点数 |
+| `config` | 项目级键值配置 |
 
-### 语义搜索
+### Milvus（语义向量）
 
-```sql
--- 搜索与"孤高自傲"语义最接近的角色
-SELECT n.name, cbm_cosine_i8(v.vector, ?) AS score
-FROM nodes n JOIN node_vectors v ON n.id = v.node_id
-WHERE n.project = '红楼梦' AND n.label = 'Character'
-ORDER BY score DESC LIMIT 10;
-```
+默认集合：`novelbase_nodes_1024`
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `node_id` | Int64（主键） | SQLite 节点 ID |
+| `project` | VarChar(256) | 项目名，检索时强制过滤 |
+| `label` | VarChar(64) | Character / Location / Note… |
+| `name` | VarChar(2048) | 节点名，便于直接展示 |
+| `source` | VarChar(64) | original / continuation |
+| `vector` | FloatVector(1024) | qwen3.7-text-embedding-flash 向量 |
+
+索引：**HNSW + COSINE**（`M=16`、`efConstruction=200`，检索 `ef=64`）。每个项目通过 `project == "..."` 过滤，互不干扰。
 
 搜索流程：
-1. 用户输入关键词 → fastembed 生成 f32 向量
-2. int8 量化 → SQLite BLOB
-3. `cbm_cosine_i8()` SQLite 自定义函数算余弦相似度
-4. 多关键词时取 min 分（所有关键词都相关才高分）
-5. OOV 关键词自动回退到稀疏随机投影
+
+```
+用户输入自然语言
+  → 阿里云百炼 qwen3.7-text-embedding-flash 生成 1024 维查询向量
+  → POST /v2/vectordb/entities/search
+     filter: project == "红楼梦" and label == "Character"
+     annsField: vector, metricType: COSINE
+  → Milvus HNSW 返回 top-k 节点 ID + distance
+  → SQLite 按 ID 回填完整属性/关系
+```
+
+为什么用 Milvus：ANN 索引、标量过滤、多项目隔离、可横向扩展；SQLite 不再承担逐行余弦扫描。
 
 ---
 
@@ -383,24 +459,27 @@ ORDER BY score DESC LIMIT 10;
 
 ```
 src/
-  main.rs              入口（CLI + MCP 服务器）
-  cli/mod.rs           clap 命令行定义（8 子命令）
-  models/              数据模型（Node, Edge, NodeLabel, EdgeType）
-  store/               SQLite 存储（CRUD + FTS5 + 向量）
-    node.rs            Node 数据库操作
-    edge.rs            Edge 数据库操作
-    file_hashes.rs     增量导入哈希
-    vectors.rs         向量存储 + 余弦函数 + 搜索
-  pipeline/            多 pass 导入流水线
+  main.rs                入口（CLI + MCP 服务器 + Web UI）
+  cli/mod.rs             clap 命令行定义
+  models/                数据模型（Node, Edge, NodeLabel, EdgeType）
+  store/                 SQLite 存储（图结构 + FTS5 + 增量哈希）
+    node.rs              Node 数据库操作
+    edge.rs              Edge 数据库操作
+    file_hashes.rs       增量导入哈希
+  pipeline/              多 pass 导入流水线
     passes/
-      discover.rs      文件发现（.md 扫描）
-      parse_chapter.rs 章节解析（角色/地点/关系/情节/伏笔等）
-      embed.rs         语义向量生成
-    graph_buf/         内存图缓冲区
-  mcp/                 MCP 服务器（JSON-RPC）
-    protocol.rs        协议类型
-    tools.rs           4 个 MCP 工具
-  ui/                  Web UI（axum + D3.js）
+      discover.rs        文件发现（.md 扫描 + .novelignore）
+      parse_chapter.rs   章节解析（角色/地点/关系/情节/伏笔等）
+    graph_buf/           内存图缓冲区
+  vector/                Milvus 语义向量
+    embed.rs             阿里云百炼 qwen3.7-text-embedding-flash 客户端
+    milvus.rs            Milvus RESTful API v2 客户端
+    text.rs              节点 → 可嵌入文本
+  mcp/                   MCP 服务器（JSON-RPC）
+    protocol.rs          协议类型
+    tools.rs             18 个 MCP 工具
+  ui/                    Web UI（axum + D3.js）
+docker-compose.milvus.yml
 ```
 
 导入流程：
@@ -408,8 +487,18 @@ src/
 ```
 .md 文件 → DiscoverPass（发现文件）
          → ParseChapterPass（解析角色/地点/关系/伏笔…）
-         → EmbeddingPass（生成语义向量）
-         → GraphBuffer → dump_to_store → SQLite
+         → GraphBuffer → dump_to_store → SQLite（真实 ID）
+                                      └→ vector sync
+                                          文本 → Qwen 1024d → Milvus upsert
+                                                          → 清理孤儿向量
+```
+
+查询流程：
+
+```
+keyword → SQLite FTS5
+自然语言 → Qwen Embedding → Milvus HNSW → node IDs → SQLite 详情
+图关系 → SQLite edges 遍历
 ```
 
 ---
@@ -419,10 +508,13 @@ src/
 | 组件 | 选型 |
 |------|------|
 | 语言 | Rust 2021 edition |
-| 存储 | SQLite (bundled, FTS5, 余弦函数) |
+| 图存储 | SQLite (bundled, FTS5, WAL) |
+| 向量数据库 | **Milvus 3.x Standalone（Docker Compose）** |
+| Milvus 客户端 | RESTful API v2（ureq，同步 HTTP） |
+| 语义模型 | 阿里云百炼 `qwen3.7-text-embedding-flash`（1024 维） |
+| 索引 | Milvus HNSW + COSINE |
 | CLI | clap v4 |
 | 并行 | rayon |
-| 语义搜索 | fastembed (bge-small-zh-v1.5, 512维 int8) |
 | Web | axum + tokio + D3.js |
 | 哈希 | sha2 |
 
@@ -430,9 +522,53 @@ src/
 
 ## 配置
 
+复制 `.env.example` 为 `.env` 并填写 `QWEN_API_KEY` / `QWEN_EMBEDDING_URL`；
+程序启动时自动读取项目根目录的 `.env`（`.env` 已加入 `.gitignore`）。
+
 | 环境变量 | 默认值 | 说明 |
 |---------|--------|------|
 | `RUST_LOG` | `info` | 日志级别：`debug`, `info`, `warn`, `error` |
+| `MILVUS_URI` | `http://localhost:19530` | Milvus REST 地址 |
+| `MILVUS_TOKEN` | `root:Milvus` | Milvus 认证 token |
+| `MILVUS_COLLECTION` | `novelbase_nodes_1024` | 集合名；换模型时建议换新集合 |
+| `MILVUS_DIM` | `1024` | 向量维度，必须与 Qwen 模型一致 |
+| `QWEN_API_KEY` | *(必填)* | 阿里云百炼 API Key（也支持 `DASHSCOPE_API_KEY`） |
+| `QWEN_EMBEDDING_URL` | DashScope OpenAI 兼容地址 | Embedding 接口完整 URL，由你填写 |
+| `QWEN_EMBEDDING_MODEL` | `qwen3.7-text-embedding-flash` | 模型名 |
+| `QWEN_EMBEDDING_DIM` | `1024` | 向量维度（支持 1024/768/512/256） |
+
+### Milvus 运维
+
+```bash
+# 启动
+docker compose -f docker-compose.milvus.yml up -d
+
+# 健康检查（返回 OK）
+curl -f http://localhost:9091/healthz
+
+# 查看状态（连接/集合/向量数）
+cargo run --release -- milvus-status
+
+# 停止（保留数据）
+docker compose -f docker-compose.milvus.yml down
+
+# 停止并删除数据
+docker compose -f docker-compose.milvus.yml down
+rm -rf .milvus
+```
+
+Milvus Web UI：`http://localhost:9091/webui/`
+
+### 常见问题
+
+| 问题 | 处理 |
+|------|------|
+| `无法连接 Milvus` | 先 `docker compose -f docker-compose.milvus.yml up -d`，再 `curl http://localhost:9091/healthz` |
+| 导入成功但语义检索没结果 | 导入时未配置 `QWEN_API_KEY` 或用了 `--no-embed`；设置 Key 后运行 `cli vectorize --project <项目>` |
+| Embedding API 401/403 | Key 无效或没有模型权限；检查 `QWEN_API_KEY` 和 `QWEN_EMBEDDING_URL` |
+| 换了 embedding 模型/维度 | 同时设置 `QWEN_EMBEDDING_MODEL`、`QWEN_EMBEDDING_DIM`、`MILVUS_COLLECTION`、`MILVUS_DIM`，再 `cli vectorize --rebuild` |
+| 向量数比节点数多 | 运行 `cli vectorize --project <项目>` 清理孤儿向量 |
+| 端口 19530/9091 被占用 | 修改 `docker-compose.milvus.yml` 的端口映射并同步设置 `MILVUS_URI` |
 
 ---
 

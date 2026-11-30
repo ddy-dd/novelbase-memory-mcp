@@ -37,8 +37,8 @@ rayon = "1"
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 
-# ── 向量嵌入（语义搜索） ──
-fastembed = "4"
+# ── 向量数据库（Milvus，Docker 中运行；走 RESTful API v2） ──
+ureq = { version = "2.12", features = ["json"] }
 
 [dev-dependencies]
 tempfile = "3"    # 测试时创建临时目录
