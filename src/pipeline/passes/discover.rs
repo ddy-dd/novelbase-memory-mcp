@@ -11,8 +11,8 @@
 //! - .novelignore 忽略规则匹配
 
 use crate::models::{Node, NodeLabel};
-use crate::pipeline::{Context, PipelinePass, PipelineError};
 use crate::pipeline::novelignore::NovelIgnore;
+use crate::pipeline::{Context, PipelineError, PipelinePass};
 use crate::store::file_hashes::FileHash;
 use rayon::prelude::*;
 use std::path::Path;
@@ -60,12 +60,12 @@ impl PipelinePass for DiscoverPass {
             // 只处理 .md 文件
             if file_path.extension().map(|e| e == "md").unwrap_or(false) {
                 ctx.files_scanned += 1;
-                let file_name = file_path.file_name()
+                let file_name = file_path
+                    .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("unknown")
                     .to_string();
-                let rel_path = file_path.strip_prefix(path)
-                    .unwrap_or(&file_path);
+                let rel_path = file_path.strip_prefix(path).unwrap_or(&file_path);
                 let rel_str = rel_path.to_string_lossy().to_string();
 
                 // 检查 .novelignore
@@ -74,7 +74,11 @@ impl PipelinePass for DiscoverPass {
                     continue;
                 }
 
-                md_files.push(MdEntry { file_name, rel_str, file_path });
+                md_files.push(MdEntry {
+                    file_name,
+                    rel_str,
+                    file_path,
+                });
             }
         }
 
@@ -98,7 +102,9 @@ impl PipelinePass for DiscoverPass {
             match hash_res {
                 Some((hash, qn)) => {
                     // 从数据库查这个文件的旧 hash
-                    let existing = ctx.store.get_file_hash(ctx.project_name, &md_file.rel_str)?;
+                    let existing = ctx
+                        .store
+                        .get_file_hash(ctx.project_name, &md_file.rel_str)?;
                     if let Some(old) = existing {
                         if old.sha256 == hash.sha256 {
                             if ctx.is_incremental {
@@ -107,8 +113,13 @@ impl PipelinePass for DiscoverPass {
                                 continue;
                             }
                             // 全量模式：保留旧行为，创建一个 File 节点
-                            let mut node = Node::new(ctx.project_name, NodeLabel::File, &md_file.file_name, qn)
-                                .with_file(&md_file.rel_str);
+                            let mut node = Node::new(
+                                ctx.project_name,
+                                NodeLabel::File,
+                                &md_file.file_name,
+                                qn,
+                            )
+                            .with_file(&md_file.rel_str);
                             node.properties.insert("source", ctx.source);
                             ctx.graph.upsert_node(node);
                             skip_count += 1;
@@ -117,8 +128,9 @@ impl PipelinePass for DiscoverPass {
                     }
 
                     // 新文件或已修改 → 创建节点，更新 hash 记录
-                    let mut node = Node::new(ctx.project_name, NodeLabel::File, &md_file.file_name, qn)
-                        .with_file(&md_file.rel_str);
+                    let mut node =
+                        Node::new(ctx.project_name, NodeLabel::File, &md_file.file_name, qn)
+                            .with_file(&md_file.rel_str);
                     node.properties.insert("source", ctx.source);
                     let id = ctx.graph.upsert_node(node);
                     ctx.store.upsert_file_hash(hash)?;
@@ -134,7 +146,10 @@ impl PipelinePass for DiscoverPass {
             }
         }
 
-        println!("  结果: {} 个新文件, {} 个跳过, {} 个被忽略", new_count, skip_count, ignored_count);
+        println!(
+            "  结果: {} 个新文件, {} 个跳过, {} 个被忽略",
+            new_count, skip_count, ignored_count
+        );
         Ok(())
     }
 }

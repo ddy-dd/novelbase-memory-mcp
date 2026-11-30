@@ -17,9 +17,9 @@ pub struct ConfigEntry {
 impl super::Store {
     /// 获取配置值
     pub fn get_config(&self, project: &str, key: &str) -> Result<Option<String>, StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT value FROM config WHERE project = ?1 AND key = ?2"
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT value FROM config WHERE project = ?1 AND key = ?2")?;
         let mut rows = stmt.query_map(rusqlite::params![project, key], |row| {
             row.get::<_, String>(0)
         })?;
@@ -46,7 +46,7 @@ impl super::Store {
     /// 列出项目所有配置
     pub fn list_configs(&self, project: &str) -> Result<Vec<ConfigEntry>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT project, key, value, updated_at FROM config WHERE project = ?1 ORDER BY key"
+            "SELECT project, key, value, updated_at FROM config WHERE project = ?1 ORDER BY key",
         )?;
         let rows = stmt.query_map(rusqlite::params![project], |row| {
             Ok(ConfigEntry {
@@ -97,7 +97,9 @@ mod tests {
         );
 
         // 多配置
-        store.set_config("novel", "default_project", "my_novel").unwrap();
+        store
+            .set_config("novel", "default_project", "my_novel")
+            .unwrap();
         let configs = store.list_configs("novel").unwrap();
         assert_eq!(configs.len(), 2);
 

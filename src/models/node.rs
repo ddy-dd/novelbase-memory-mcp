@@ -104,7 +104,7 @@ impl NodeLabel {
             Self::Note => "笔记",
             Self::Project => "项目",
             Self::File => "文件",
-            Self::Organization => "组织"
+            Self::Organization => "组织",
         }
     }
 }
@@ -167,7 +167,10 @@ impl Properties {
     pub fn insert(&mut self, key: &str, value: impl Into<serde_json::Value>) {
         // 💡 `as_object_mut()` 返回 `Option<&mut Map>`
         //    unwrap 是因为我们保证 inner 一定是 Object
-        self.inner.as_object_mut().unwrap().insert(key.to_string(), value.into());
+        self.inner
+            .as_object_mut()
+            .unwrap()
+            .insert(key.to_string(), value.into());
     }
 
     /// 转为 JSON 字符串
@@ -213,12 +216,7 @@ impl Node {
     ///
     /// 💡 这是 Rust 的"构造器模式"——用函数代替直接访问字段
     ///    可以在这里做校验或默认值填充
-    pub fn new(
-        project: &str,
-        label: NodeLabel,
-        name: &str,
-        qualified_name: &str,
-    ) -> Self {
+    pub fn new(project: &str, label: NodeLabel, name: &str, qualified_name: &str) -> Self {
         Self {
             id: 0,
             project: project.to_string(),
@@ -298,9 +296,14 @@ mod tests {
 
     #[test]
     fn test_node_builder() {
-        let node = Node::new("test_project", NodeLabel::Character, "张三", "test_project.张三")
-            .with_file("第一章.md")
-            .with_lines(1, 50);
+        let node = Node::new(
+            "test_project",
+            NodeLabel::Character,
+            "张三",
+            "test_project.张三",
+        )
+        .with_file("第一章.md")
+        .with_lines(1, 50);
 
         assert_eq!(node.name, "张三");
         assert_eq!(node.file_path, Some("第一章.md".to_string()));

@@ -16,7 +16,7 @@
 //! 角色行格式：`- 本名：别名1、别名2（身份，性格，外貌：xxx，动机：xxx，心理：xxx，结局：xxx）`
 
 use crate::models::{Edge, EdgeType, Node, NodeLabel};
-use crate::pipeline::{Context, PipelinePass, PipelineError};
+use crate::pipeline::{Context, PipelineError, PipelinePass};
 use rayon::prelude::*;
 use std::path::Path;
 
@@ -29,8 +29,8 @@ use std::path::Path;
 struct ParsedFile {
     file_id: i64,
     file_name: String,
-    source: String,          // "original" 或 "continuation"
-    chapter: String,         // 从 "# 第X回" 提取
+    source: String,  // "original" 或 "continuation"
+    chapter: String, // 从 "# 第X回" 提取
     characters: Vec<CharacterInfo>,
     locations: Vec<LocationInfo>,
     relationships: Vec<RelationshipInfo>,
@@ -46,15 +46,15 @@ struct ParsedFile {
 #[derive(Debug)]
 struct CharacterInfo {
     name: String,
-    source_line: u32,         // 在文件中的行号（原文溯源）
-    aliases: String,          // 别名
-    identity: String,         // 身份
-    personality: String,      // 性格
-    appearance: String,       // 外貌
-    motivation: String,       // 动机
-    psychology: String,       // 心理活动
-    fate: String,             // 结局
-    traits: String,           // 原始描述（兼容旧格式）
+    source_line: u32,    // 在文件中的行号（原文溯源）
+    aliases: String,     // 别名
+    identity: String,    // 身份
+    personality: String, // 性格
+    appearance: String,  // 外貌
+    motivation: String,  // 动机
+    psychology: String,  // 心理活动
+    fate: String,        // 结局
+    traits: String,      // 原始描述（兼容旧格式）
 }
 
 /// 地点信息
@@ -77,25 +77,25 @@ struct RelationshipInfo {
 /// 情节阶段信息
 #[derive(Debug)]
 struct PlotPhaseInfo {
-    phase: String,       // 开端/发展/高潮/结局
-    chapters: String,    // 1-5回
+    phase: String,    // 开端/发展/高潮/结局
+    chapters: String, // 1-5回
     description: String,
 }
 
 /// 矛盾冲突
 #[derive(Debug)]
 struct ConflictInfo {
-    parties: String,     // 宝玉 vs 父亲
-    nature: String,      // 仕途与自由
+    parties: String, // 宝玉 vs 父亲
+    nature: String,  // 仕途与自由
 }
 
 /// 社会环境/时代背景
 #[derive(Debug)]
 struct SocialEnvInfo {
-    era: String,         // 时代
-    society: String,     // 社会背景
-    customs: String,     // 风俗
-    culture: String,     // 文化
+    era: String,     // 时代
+    society: String, // 社会背景
+    customs: String, // 风俗
+    culture: String, // 文化
 }
 
 /// 伏笔信息
@@ -118,8 +118,8 @@ struct TwistInfo {
 /// 标签分类信息
 #[derive(Debug)]
 struct TagCategory {
-    category: String,   // 如"情节"、"文化"、"时空"
-    tags: Vec<String>,  // 如["元妃省亲", "抄检大观园"]
+    category: String,  // 如"情节"、"文化"、"时空"
+    tags: Vec<String>, // 如["元妃省亲", "抄检大观园"]
 }
 
 // ============================================================
@@ -136,11 +136,14 @@ impl PipelinePass for ParseChapterPass {
 
     fn run(&self, ctx: &mut Context) -> Result<(), PipelineError> {
         // 第1步：从 GraphBuffer 取出所有 File 节点
-        let file_infos: Vec<(i64, String, String)> = ctx.graph
+        let file_infos: Vec<(i64, String, String)> = ctx
+            .graph
             .find_by_label(NodeLabel::File)
             .iter()
             .filter_map(|n| {
-                n.file_path.as_ref().map(|p| (n.id, n.name.clone(), p.clone()))
+                n.file_path
+                    .as_ref()
+                    .map(|p| (n.id, n.name.clone(), p.clone()))
             })
             .collect();
 
@@ -184,7 +187,10 @@ impl PipelinePass for ParseChapterPass {
         for result in &results {
             let parsed = match result {
                 Ok(p) => p,
-                Err(e) => { eprintln!("  跳过: {}", e); continue; }
+                Err(e) => {
+                    eprintln!("  跳过: {}", e);
+                    continue;
+                }
             };
 
             // ── 处理角色 ──
@@ -200,7 +206,8 @@ impl PipelinePass for ParseChapterPass {
                     node.properties.insert("identity", ch.identity.as_str());
                 }
                 if !ch.personality.is_empty() {
-                    node.properties.insert("personality", ch.personality.as_str());
+                    node.properties
+                        .insert("personality", ch.personality.as_str());
                 }
                 if !ch.appearance.is_empty() {
                     node.properties.insert("appearance", ch.appearance.as_str());
@@ -238,7 +245,8 @@ impl PipelinePass for ParseChapterPass {
                 let qn = format!("{}.{}", project_name, loc.name);
                 let mut node = Node::new(&project_name, NodeLabel::Location, &loc.name, &qn);
                 if !loc.description.is_empty() {
-                    node.properties.insert("description", loc.description.as_str());
+                    node.properties
+                        .insert("description", loc.description.as_str());
                 }
                 if !parsed.chapter.is_empty() {
                     node.properties.insert("chapter", parsed.chapter.as_str());
@@ -276,7 +284,8 @@ impl PipelinePass for ParseChapterPass {
 
                     let mut edge = Edge::new(&project_name, a_id, b_id, edge_type);
                     if !rel.description.is_empty() {
-                        edge.properties.insert("description", rel.description.as_str());
+                        edge.properties
+                            .insert("description", rel.description.as_str());
                     }
                     ctx.graph.insert_edge(edge);
                     rel_count += 1;
@@ -290,7 +299,8 @@ impl PipelinePass for ParseChapterPass {
                 node.properties.insert("plot_phase", pp.phase.as_str());
                 node.properties.insert("chapters", pp.chapters.as_str());
                 if !pp.description.is_empty() {
-                    node.properties.insert("description", pp.description.as_str());
+                    node.properties
+                        .insert("description", pp.description.as_str());
                 }
                 node.properties.insert("source", parsed.source.as_str());
                 let note_id = ctx.graph.upsert_node(node);
@@ -314,10 +324,18 @@ impl PipelinePass for ParseChapterPass {
             if let Some(env) = &parsed.environment {
                 let qn = format!("{}.环境设定", project_name);
                 let mut node = Node::new(&project_name, NodeLabel::Note, "环境设定", &qn);
-                if !env.era.is_empty() { node.properties.insert("era", env.era.as_str()); }
-                if !env.society.is_empty() { node.properties.insert("society", env.society.as_str()); }
-                if !env.customs.is_empty() { node.properties.insert("customs", env.customs.as_str()); }
-                if !env.culture.is_empty() { node.properties.insert("culture", env.culture.as_str()); }
+                if !env.era.is_empty() {
+                    node.properties.insert("era", env.era.as_str());
+                }
+                if !env.society.is_empty() {
+                    node.properties.insert("society", env.society.as_str());
+                }
+                if !env.customs.is_empty() {
+                    node.properties.insert("customs", env.customs.as_str());
+                }
+                if !env.culture.is_empty() {
+                    node.properties.insert("culture", env.culture.as_str());
+                }
                 node.properties.insert("source", parsed.source.as_str());
                 let note_id = ctx.graph.upsert_node(node);
                 let edge = Edge::new(&project_name, note_id, parsed.file_id, EdgeType::Mentions);
@@ -330,19 +348,26 @@ impl PipelinePass for ParseChapterPass {
                 let tgt_qn = format!("{}.伏笔.{}", project_name, fw.target);
                 let mut src = Node::new(&project_name, NodeLabel::Note, &fw.source, &src_qn);
                 src.properties.insert("type", "foreshadow");
-                src.properties.insert("description", fw.description.as_str());
+                src.properties
+                    .insert("description", fw.description.as_str());
                 src.properties.insert("source", parsed.source.as_str());
                 // 🏷️ 伏笔状态：pending（待收回）/ resolved（已收回）
-                src.properties.insert("foreshadow_status", fw.status.as_str());
+                src.properties
+                    .insert("foreshadow_status", fw.status.as_str());
                 let src_id = ctx.graph.upsert_node(src);
                 let mut tgt = Node::new(&project_name, NodeLabel::Note, &fw.target, &tgt_qn);
                 tgt.properties.insert("type", "foreshadow_target");
                 tgt.properties.insert("source", parsed.source.as_str());
                 let tgt_id = ctx.graph.upsert_node(tgt);
                 let mut edge = Edge::new(&project_name, src_id, tgt_id, EdgeType::Foreshadows);
-                edge.properties.insert("description", fw.description.as_str());
+                edge.properties
+                    .insert("description", fw.description.as_str());
                 ctx.graph.insert_edge(edge);
-                let status_label = if fw.status == "resolved" { "✅ 已收回" } else { "⏳ 待收回" };
+                let status_label = if fw.status == "resolved" {
+                    "✅ 已收回"
+                } else {
+                    "⏳ 待收回"
+                };
                 println!("  伏笔: {} → {} [{}]", fw.source, fw.target, status_label);
             }
 
@@ -353,7 +378,8 @@ impl PipelinePass for ParseChapterPass {
                 node.properties.insert("type", "twist");
                 node.properties.insert("reality", tw.reality.as_str());
                 if !tw.description.is_empty() {
-                    node.properties.insert("description", tw.description.as_str());
+                    node.properties
+                        .insert("description", tw.description.as_str());
                 }
                 node.properties.insert("source", parsed.source.as_str());
                 ctx.graph.upsert_node(node);
@@ -361,14 +387,21 @@ impl PipelinePass for ParseChapterPass {
             }
         }
 
-        let fw_count: usize = results.iter()
-            .map(|r| r.as_ref().map(|p| p.foreshadows.len()).unwrap_or(0)).sum();
-        let tw_count: usize = results.iter()
-            .map(|r| r.as_ref().map(|p| p.twists.len()).unwrap_or(0)).sum();
+        let fw_count: usize = results
+            .iter()
+            .map(|r| r.as_ref().map(|p| p.foreshadows.len()).unwrap_or(0))
+            .sum();
+        let tw_count: usize = results
+            .iter()
+            .map(|r| r.as_ref().map(|p| p.twists.len()).unwrap_or(0))
+            .sum();
 
         let mut tag_count = 0;
         for result in &results {
-            let parsed = match result { Ok(p) => p, Err(_) => continue };
+            let parsed = match result {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
             for tc in &parsed.tag_categories {
                 for tag_name in &tc.tags {
                     let qn = format!("{}.标签.{}", project_name, tag_name);
@@ -377,7 +410,8 @@ impl PipelinePass for ParseChapterPass {
                     node.properties.insert("category", tc.category.as_str());
                     node.properties.insert("source", parsed.source.as_str());
                     let tag_id = ctx.graph.upsert_node(node);
-                    let edge = Edge::new(&project_name, tag_id, parsed.file_id, EdgeType::TaggedWith);
+                    let edge =
+                        Edge::new(&project_name, tag_id, parsed.file_id, EdgeType::TaggedWith);
                     ctx.graph.insert_edge(edge);
                     tag_count += 1;
                 }
@@ -430,11 +464,16 @@ impl ParseChapterPass {
                 in_section = rest.trim() == "角色" || rest.trim() == "人物";
                 continue;
             }
-            if !in_section || t.starts_with("## ") { in_section = false; continue; }
+            if !in_section || t.starts_with("## ") {
+                in_section = false;
+                continue;
+            }
 
             if let Some(item) = t.strip_prefix("- ") {
                 let item = item.trim();
-                if item.is_empty() { continue; }
+                if item.is_empty() {
+                    continue;
+                }
 
                 let (name, raw_desc) = match item.split_once(':') {
                     Some((n, d)) => (n.trim().to_string(), d.trim().to_string()),
@@ -481,18 +520,35 @@ impl ParseChapterPass {
                 in_section = rest.trim() == "地点" || rest.trim() == "场所";
                 continue;
             }
-            if !in_section || t.starts_with("## ") { in_section = false; continue; }
+            if !in_section || t.starts_with("## ") {
+                in_section = false;
+                continue;
+            }
 
             if let Some(item) = t.strip_prefix("- ") {
                 let item = item.trim();
-                if item.is_empty() { continue; }
+                if item.is_empty() {
+                    continue;
+                }
 
                 if let Some((name, desc)) = item.split_once(':') {
-                    locs.push(LocationInfo { name: name.trim().to_string(), source_line: line_num, description: desc.trim().to_string() });
+                    locs.push(LocationInfo {
+                        name: name.trim().to_string(),
+                        source_line: line_num,
+                        description: desc.trim().to_string(),
+                    });
                 } else if let Some((name, desc)) = item.split_once('：') {
-                    locs.push(LocationInfo { name: name.trim().to_string(), source_line: line_num, description: desc.trim().to_string() });
+                    locs.push(LocationInfo {
+                        name: name.trim().to_string(),
+                        source_line: line_num,
+                        description: desc.trim().to_string(),
+                    });
                 } else {
-                    locs.push(LocationInfo { name: item.to_string(), source_line: line_num, description: String::new() });
+                    locs.push(LocationInfo {
+                        name: item.to_string(),
+                        source_line: line_num,
+                        description: String::new(),
+                    });
                 }
             }
         }
@@ -514,11 +570,16 @@ impl ParseChapterPass {
                 in_section = rest.trim() == "关系" || rest.trim() == "关系图谱";
                 continue;
             }
-            if !in_section || t.starts_with("## ") { in_section = false; continue; }
+            if !in_section || t.starts_with("## ") {
+                in_section = false;
+                continue;
+            }
 
             if let Some(item) = t.strip_prefix("- ") {
                 let item = item.trim();
-                if item.is_empty() { continue; }
+                if item.is_empty() {
+                    continue;
+                }
 
                 // 找 → 或 -> 分隔
                 // 💡 "→" 在 UTF-8 中占 3 字节，"->" 占 2 字节
@@ -581,21 +642,44 @@ impl ParseChapterPass {
 
                 for segment in inside.split('，') {
                     let seg = segment.trim();
-                    if seg.is_empty() { continue; }
+                    if seg.is_empty() {
+                        continue;
+                    }
                     // 识别带前缀的字段
-                    let handled = if let Some(f) = seg.strip_prefix("外貌：").or_else(|| seg.strip_prefix("外貌:")) {
-                        appearance = f.trim().to_string(); true
-                    } else if let Some(f) = seg.strip_prefix("动机：").or_else(|| seg.strip_prefix("动机:")) {
-                        motivation = f.trim().to_string(); true
-                    } else if let Some(f) = seg.strip_prefix("心理：").or_else(|| seg.strip_prefix("心理:")) {
-                        psychology = f.trim().to_string(); true
-                    } else if let Some(f) = seg.strip_prefix("结局：").or_else(|| seg.strip_prefix("结局:")) {
-                        fate = f.trim().to_string(); true
-                    } else { false };
+                    let handled = if let Some(f) = seg
+                        .strip_prefix("外貌：")
+                        .or_else(|| seg.strip_prefix("外貌:"))
+                    {
+                        appearance = f.trim().to_string();
+                        true
+                    } else if let Some(f) = seg
+                        .strip_prefix("动机：")
+                        .or_else(|| seg.strip_prefix("动机:"))
+                    {
+                        motivation = f.trim().to_string();
+                        true
+                    } else if let Some(f) = seg
+                        .strip_prefix("心理：")
+                        .or_else(|| seg.strip_prefix("心理:"))
+                    {
+                        psychology = f.trim().to_string();
+                        true
+                    } else if let Some(f) = seg
+                        .strip_prefix("结局：")
+                        .or_else(|| seg.strip_prefix("结局:"))
+                    {
+                        fate = f.trim().to_string();
+                        true
+                    } else {
+                        false
+                    };
 
                     if !handled {
-                        if identity.is_empty() { identity = seg.to_string(); }
-                        else if personality.is_empty() { personality = seg.to_string(); }
+                        if identity.is_empty() {
+                            identity = seg.to_string();
+                        } else if personality.is_empty() {
+                            personality = seg.to_string();
+                        }
                     }
                 }
 
@@ -603,8 +687,12 @@ impl ParseChapterPass {
                     name: name.to_string(),
                     source_line,
                     aliases: before_paren.to_string(),
-                    identity, personality,
-                    appearance, motivation, psychology, fate,
+                    identity,
+                    personality,
+                    appearance,
+                    motivation,
+                    psychology,
+                    fate,
                     traits: String::new(),
                 };
             }
@@ -639,12 +727,18 @@ impl ParseChapterPass {
                 in_section = rest.trim() == "情节脉络" || rest.trim() == "结构";
                 continue;
             }
-            if !in_section || t.starts_with("## ") { in_section = false; continue; }
+            if !in_section || t.starts_with("## ") {
+                in_section = false;
+                continue;
+            }
             if let Some(item) = t.strip_prefix("- ") {
                 let item = item.trim();
-                if item.is_empty() { continue; }
+                if item.is_empty() {
+                    continue;
+                }
                 // 格式：阶段: 回目，描述
-                if let Some((phase, rest)) = item.split_once('：').or_else(|| item.split_once(':')) {
+                if let Some((phase, rest)) = item.split_once('：').or_else(|| item.split_once(':'))
+                {
                     let phase = phase.trim();
                     if let Some((chapters, desc)) = rest.split_once('，') {
                         phases.push(PlotPhaseInfo {
@@ -678,11 +772,18 @@ impl ParseChapterPass {
                 in_section = rest.trim() == "冲突" || rest.trim() == "矛盾";
                 continue;
             }
-            if !in_section || t.starts_with("## ") { in_section = false; continue; }
+            if !in_section || t.starts_with("## ") {
+                in_section = false;
+                continue;
+            }
             if let Some(item) = t.strip_prefix("- ") {
                 let item = item.trim();
-                if item.is_empty() { continue; }
-                if let Some((parties, nature)) = item.split_once("→").or_else(|| item.split_once("->")) {
+                if item.is_empty() {
+                    continue;
+                }
+                if let Some((parties, nature)) =
+                    item.split_once("→").or_else(|| item.split_once("->"))
+                {
                     conflicts.push(ConflictInfo {
                         parties: parties.trim().to_string(),
                         nature: nature.trim().to_string(),
@@ -707,8 +808,10 @@ impl ParseChapterPass {
     /// - `- 文化：诗词、戏曲`
     fn extract_environment(content: &str) -> Option<SocialEnvInfo> {
         let mut env = SocialEnvInfo {
-            era: String::new(), society: String::new(),
-            customs: String::new(), culture: String::new(),
+            era: String::new(),
+            society: String::new(),
+            customs: String::new(),
+            culture: String::new(),
         };
         let mut in_section = false;
         let mut found = false;
@@ -718,7 +821,10 @@ impl ParseChapterPass {
                 in_section = rest.trim() == "环境" || rest.trim() == "背景";
                 continue;
             }
-            if !in_section || t.starts_with("## ") { in_section = false; continue; }
+            if !in_section || t.starts_with("## ") {
+                in_section = false;
+                continue;
+            }
             if let Some(item) = t.strip_prefix("- ") {
                 let item = item.trim();
                 if let Some((k, v)) = item.split_once('：').or_else(|| item.split_once(':')) {
@@ -733,7 +839,11 @@ impl ParseChapterPass {
                 }
             }
         }
-        if found { Some(env) } else { None }
+        if found {
+            Some(env)
+        } else {
+            None
+        }
     }
 
     /// 解析 `## 伏笔` 章节
@@ -753,13 +863,23 @@ impl ParseChapterPass {
                 in_section = rest.trim() == "伏笔" || rest.trim() == "铺垫";
                 continue;
             }
-            if !in_section || t.starts_with("## ") { in_section = false; continue; }
+            if !in_section || t.starts_with("## ") {
+                in_section = false;
+                continue;
+            }
             if let Some(item) = t.strip_prefix("- ") {
                 let item = item.trim();
-                if item.is_empty() { continue; }
+                if item.is_empty() {
+                    continue;
+                }
                 // 格式：来源 → 目标：描述
-                if let Some((arrow_part, desc)) = item.split_once('：').or_else(|| item.split_once(':')) {
-                    if let Some((src, tgt)) = arrow_part.split_once("→").or_else(|| arrow_part.split_once("->")) {
+                if let Some((arrow_part, desc)) =
+                    item.split_once('：').or_else(|| item.split_once(':'))
+                {
+                    if let Some((src, tgt)) = arrow_part
+                        .split_once("→")
+                        .or_else(|| arrow_part.split_once("->"))
+                    {
                         let raw_desc = desc.trim();
                         // 从描述中提取状态标记
                         let (clean_desc, status) = Self::parse_foreshadow_status(raw_desc);
@@ -812,18 +932,29 @@ impl ParseChapterPass {
                 in_section = rest.trim() == "反转" || rest.trim() == "转折";
                 continue;
             }
-            if !in_section || t.starts_with("## ") { in_section = false; continue; }
+            if !in_section || t.starts_with("## ") {
+                in_section = false;
+                continue;
+            }
             if let Some(item) = t.strip_prefix("- ") {
                 let item = item.trim();
-                if item.is_empty() { continue; }
+                if item.is_empty() {
+                    continue;
+                }
                 // 格式：预期：xxx → 实际：yyy
-                if let Some((before, after)) = item.split_once("→").or_else(|| item.split_once("->")) {
-                    let expectation = before.trim()
-                        .strip_prefix("预期：").or_else(|| before.trim().strip_prefix("预期:"))
+                if let Some((before, after)) =
+                    item.split_once("→").or_else(|| item.split_once("->"))
+                {
+                    let expectation = before
+                        .trim()
+                        .strip_prefix("预期：")
+                        .or_else(|| before.trim().strip_prefix("预期:"))
                         .unwrap_or(before.trim())
                         .to_string();
-                    let reality = after.trim()
-                        .strip_prefix("实际：").or_else(|| after.trim().strip_prefix("实际:"))
+                    let reality = after
+                        .trim()
+                        .strip_prefix("实际：")
+                        .or_else(|| after.trim().strip_prefix("实际:"))
                         .unwrap_or(after.trim())
                         .to_string();
                     result.push(TwistInfo {
@@ -854,13 +985,21 @@ impl ParseChapterPass {
                 in_section = rest.trim() == "标签" || rest.trim() == "分类";
                 continue;
             }
-            if !in_section || t.starts_with("## ") { in_section = false; continue; }
+            if !in_section || t.starts_with("## ") {
+                in_section = false;
+                continue;
+            }
             if let Some(item) = t.strip_prefix("- ") {
                 let item = item.trim();
-                if item.is_empty() { continue; }
+                if item.is_empty() {
+                    continue;
+                }
                 // 格式：分类名：标签1、标签2、标签3
-                if let Some((cat, tags_str)) = item.split_once('：').or_else(|| item.split_once(':')) {
-                    let tags: Vec<String> = tags_str.split(['、', ',', '，'])
+                if let Some((cat, tags_str)) =
+                    item.split_once('：').or_else(|| item.split_once(':'))
+                {
+                    let tags: Vec<String> = tags_str
+                        .split(['、', ',', '，'])
                         .map(|s| s.trim())
                         .filter(|s| !s.is_empty())
                         .map(|s| s.to_string())

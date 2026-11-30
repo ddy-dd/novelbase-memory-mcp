@@ -15,13 +15,13 @@
 pub struct Trace {
     pub id: Option<i64>,
     pub project: String,
-    pub started_at: String,     // ISO 8601 格式
+    pub started_at: String, // ISO 8601 格式
     pub duration_ms: i64,
     pub files_scanned: i64,
     pub files_changed: i64,
     pub nodes_total: i64,
     pub edges_total: i64,
-    pub mode: String,            // "full" 或 "incremental"
+    pub mode: String, // "full" 或 "incremental"
 }
 
 impl super::Store {
@@ -49,7 +49,11 @@ impl super::Store {
     }
 
     /// 获取最近 N 条索引记录
-    pub fn get_recent_traces(&self, project: &str, limit: usize) -> Result<Vec<Trace>, super::StoreError> {
+    pub fn get_recent_traces(
+        &self,
+        project: &str,
+        limit: usize,
+    ) -> Result<Vec<Trace>, super::StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, project, started_at, duration_ms, files_scanned, files_changed,
                     nodes_total, edges_total, mode
@@ -170,14 +174,36 @@ mod tests {
         assert_eq!(store.count_nodes("novel").unwrap(), 0);
         assert_eq!(store.count_edges("novel").unwrap(), 0);
 
-        use crate::models::{Node, NodeLabel, Edge, EdgeType};
-        store.upsert_node(&Node::new("novel", NodeLabel::Character, "张三", "novel.张三")).unwrap();
-        store.upsert_node(&Node::new("novel", NodeLabel::Character, "李四", "novel.李四")).unwrap();
+        use crate::models::{Edge, EdgeType, Node, NodeLabel};
+        store
+            .upsert_node(&Node::new(
+                "novel",
+                NodeLabel::Character,
+                "张三",
+                "novel.张三",
+            ))
+            .unwrap();
+        store
+            .upsert_node(&Node::new(
+                "novel",
+                NodeLabel::Character,
+                "李四",
+                "novel.李四",
+            ))
+            .unwrap();
         assert_eq!(store.count_nodes("novel").unwrap(), 2);
 
-        let a = store.find_node_by_qn("novel", "novel.张三").unwrap().unwrap();
-        let b = store.find_node_by_qn("novel", "novel.李四").unwrap().unwrap();
-        store.insert_edge(&Edge::new("novel", a.id, b.id, EdgeType::Knows)).unwrap();
+        let a = store
+            .find_node_by_qn("novel", "novel.张三")
+            .unwrap()
+            .unwrap();
+        let b = store
+            .find_node_by_qn("novel", "novel.李四")
+            .unwrap()
+            .unwrap();
+        store
+            .insert_edge(&Edge::new("novel", a.id, b.id, EdgeType::Knows))
+            .unwrap();
         assert_eq!(store.count_edges("novel").unwrap(), 1);
     }
 }

@@ -38,7 +38,9 @@ impl WorkerPool {
             .num_threads(count)
             .build_global();
 
-        Self { thread_count: count }
+        Self {
+            thread_count: count,
+        }
     }
 
     /// 获取默认 Worker 池（使用 CPU 核数）

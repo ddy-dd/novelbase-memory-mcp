@@ -6,8 +6,8 @@
 //! - `&'a mut GraphBuffer` — 可变引用（pass 可以往 graph 里写数据）
 //! - `&'a AtomicBool` — 线程安全的取消标志
 
-use crate::store::Store;
 use crate::pipeline::graph_buf::GraphBuffer;
+use crate::store::Store;
 use std::sync::atomic::AtomicBool;
 
 /// Pipeline 执行上下文

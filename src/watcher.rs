@@ -58,16 +58,15 @@ impl NovelWatcher {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(Ok(event)) => {
                     // 只关注 .md 文件的修改/新增
-                    let is_md = event.paths.iter().any(|p| {
-                        p.extension().and_then(|e| e.to_str()) == Some("md")
-                    });
+                    let is_md = event
+                        .paths
+                        .iter()
+                        .any(|p| p.extension().and_then(|e| e.to_str()) == Some("md"));
                     if !is_md {
                         continue;
                     }
-                    let is_modify = matches!(
-                        event.kind,
-                        EventKind::Modify(_) | EventKind::Create(_)
-                    );
+                    let is_modify =
+                        matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_));
                     if !is_modify {
                         continue;
                     }

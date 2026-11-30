@@ -77,19 +77,25 @@ impl super::Store {
         }
 
         // 伏笔状态
-        let pending_foreshadows = self.conn.query_row(
-            "SELECT COUNT(*) FROM nodes WHERE project = ?1 AND label = 'Note'
+        let pending_foreshadows = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM nodes WHERE project = ?1 AND label = 'Note'
              AND json_extract(properties, '$.foreshadow_status') = 'pending'",
-            rusqlite::params![project],
-            |row| row.get::<_, i64>(0),
-        ).unwrap_or(0);
+                rusqlite::params![project],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
 
-        let resolved_foreshadows = self.conn.query_row(
-            "SELECT COUNT(*) FROM nodes WHERE project = ?1 AND label = 'Note'
+        let resolved_foreshadows = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM nodes WHERE project = ?1 AND label = 'Note'
              AND json_extract(properties, '$.foreshadow_status') = 'resolved'",
-            rusqlite::params![project],
-            |row| row.get::<_, i64>(0),
-        ).unwrap_or(0);
+                rusqlite::params![project],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
 
         // 角色出场排行 Top10
         let mut top_characters = Vec::new();
@@ -97,7 +103,7 @@ impl super::Store {
             "SELECT n.name, COUNT(e.id) as apps FROM nodes n
              LEFT JOIN edges e ON e.source_id = n.id AND e.type = 'APPEARS_IN'
              WHERE n.project = ?1 AND n.label = 'Character'
-             GROUP BY n.id ORDER BY apps DESC LIMIT 10"
+             GROUP BY n.id ORDER BY apps DESC LIMIT 10",
         ) {
             if let Ok(rows) = stmt.query_map(rusqlite::params![project], |row| {
                 Ok(CharAppearance {
@@ -105,40 +111,53 @@ impl super::Store {
                     appearances: row.get(1)?,
                 })
             }) {
-                top_characters = rows.collect::<rusqlite::Result<Vec<_>>>().unwrap_or_default();
+                top_characters = rows
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap_or_default();
             }
         }
 
         // 活跃故事线
         let mut active_plotlines = Vec::new();
         if let Ok(mut stmt) = self.conn.prepare(
-            "SELECT name FROM nodes WHERE project = ?1 AND label = 'Plotline' ORDER BY name"
+            "SELECT name FROM nodes WHERE project = ?1 AND label = 'Plotline' ORDER BY name",
         ) {
-            if let Ok(rows) = stmt.query_map(rusqlite::params![project], |row| {
-                row.get::<_, String>(0)
-            }) {
-                active_plotlines = rows.collect::<rusqlite::Result<Vec<_>>>().unwrap_or_default();
+            if let Ok(rows) =
+                stmt.query_map(rusqlite::params![project], |row| row.get::<_, String>(0))
+            {
+                active_plotlines = rows
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap_or_default();
             }
         }
 
         // 章节/场景数
-        let chapter_count = self.conn.query_row(
-            "SELECT COUNT(*) FROM nodes WHERE project = ?1 AND label = 'Chapter'",
-            rusqlite::params![project],
-            |row| row.get::<_, i64>(0),
-        ).unwrap_or(0);
+        let chapter_count = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM nodes WHERE project = ?1 AND label = 'Chapter'",
+                rusqlite::params![project],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
 
-        let scene_count = self.conn.query_row(
-            "SELECT COUNT(*) FROM nodes WHERE project = ?1 AND label = 'Scene'",
-            rusqlite::params![project],
-            |row| row.get::<_, i64>(0),
-        ).unwrap_or(0);
+        let scene_count = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM nodes WHERE project = ?1 AND label = 'Scene'",
+                rusqlite::params![project],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
 
-        let location_count = self.conn.query_row(
-            "SELECT COUNT(*) FROM nodes WHERE project = ?1 AND label = 'Location'",
-            rusqlite::params![project],
-            |row| row.get::<_, i64>(0),
-        ).unwrap_or(0);
+        let location_count = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM nodes WHERE project = ?1 AND label = 'Location'",
+                rusqlite::params![project],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
 
         Ok(StoryOverview {
             total_nodes,
@@ -159,22 +178,64 @@ impl super::Store {
 #[cfg(test)]
 mod tests {
     use super::super::Store;
-    use crate::models::{Node, NodeLabel, Edge, EdgeType};
+    use crate::models::{Edge, EdgeType, Node, NodeLabel};
 
     #[test]
     fn test_story_overview() {
         let store = Store::open_memory().expect("打开内存数据库");
         store.ensure_project("novel").unwrap();
 
-        let a = store.upsert_node(&Node::new("novel", NodeLabel::Character, "张三", "novel.张三")).unwrap();
-        let b = store.upsert_node(&Node::new("novel", NodeLabel::Character, "李四", "novel.李四")).unwrap();
-        store.upsert_node(&Node::new("novel", NodeLabel::Location, "北京", "novel.北京")).unwrap();
-        store.upsert_node(&Node::new("novel", NodeLabel::Chapter, "第一章", "novel.第一章")).unwrap();
-        store.upsert_node(&Node::new("novel", NodeLabel::Plotline, "主线", "novel.主线")).unwrap();
+        let a = store
+            .upsert_node(&Node::new(
+                "novel",
+                NodeLabel::Character,
+                "张三",
+                "novel.张三",
+            ))
+            .unwrap();
+        let b = store
+            .upsert_node(&Node::new(
+                "novel",
+                NodeLabel::Character,
+                "李四",
+                "novel.李四",
+            ))
+            .unwrap();
+        store
+            .upsert_node(&Node::new(
+                "novel",
+                NodeLabel::Location,
+                "北京",
+                "novel.北京",
+            ))
+            .unwrap();
+        store
+            .upsert_node(&Node::new(
+                "novel",
+                NodeLabel::Chapter,
+                "第一章",
+                "novel.第一章",
+            ))
+            .unwrap();
+        store
+            .upsert_node(&Node::new(
+                "novel",
+                NodeLabel::Plotline,
+                "主线",
+                "novel.主线",
+            ))
+            .unwrap();
 
-        let ch = store.find_node_by_qn("novel", "novel.第一章").unwrap().unwrap();
-        store.insert_edge(&Edge::new("novel", a, ch.id, EdgeType::AppearsIn)).unwrap();
-        store.insert_edge(&Edge::new("novel", b, ch.id, EdgeType::AppearsIn)).unwrap();
+        let ch = store
+            .find_node_by_qn("novel", "novel.第一章")
+            .unwrap()
+            .unwrap();
+        store
+            .insert_edge(&Edge::new("novel", a, ch.id, EdgeType::AppearsIn))
+            .unwrap();
+        store
+            .insert_edge(&Edge::new("novel", b, ch.id, EdgeType::AppearsIn))
+            .unwrap();
 
         let overview = store.get_story_overview("novel").unwrap();
         assert_eq!(overview.total_nodes, 5);

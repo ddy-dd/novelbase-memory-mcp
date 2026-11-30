@@ -18,4 +18,4 @@ mod edge;
 mod node;
 
 pub use edge::{Edge, EdgeType};
-pub use node::{Node, NodeLabel,Properties};
+pub use node::{Node, NodeLabel, Properties};

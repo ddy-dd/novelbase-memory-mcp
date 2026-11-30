@@ -17,9 +17,10 @@ fn row_2_edge(row: &rusqlite::Row) -> rusqlite::Result<Edge> {
 
     let type_str: String = row.get("type")?;
     let edge_type = EdgeType::from_str(&type_str).ok_or_else(|| {
-        rusqlite::Error::ToSqlConversionFailure(Box::new(
-            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("未知边类型: {}", type_str))
-        ))
+        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("未知边类型: {}", type_str),
+        )))
     })?;
 
     Ok(Edge {
@@ -46,7 +47,11 @@ impl super::Store {
     /// + key_ext: 如果 properties 里有 "dedup_key"，作为唯一约束的一部分
     ///   允许同一对节点之间有多个同类型的边（如 rival 和 friend 两种 RELATED_TO）
     pub fn insert_edge(&self, edge: &Edge) -> Result<i64, super::StoreError> {
-        let key_ext = edge.properties.get_str("dedup_key").unwrap_or("").to_string();
+        let key_ext = edge
+            .properties
+            .get_str("dedup_key")
+            .unwrap_or("")
+            .to_string();
         let id: i64 = self.conn.query_row(
             "INSERT INTO edges (project, source_id, target_id, type, properties, key_ext)
                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -54,13 +59,13 @@ impl super::Store {
                    properties = json_patch(properties, excluded.properties)
                RETURNING id",
             rusqlite::params![
-                  edge.project,
-                  edge.source_id,
-                  edge.target_id,
-                  edge.edge_type.as_str(),
-                  edge.properties.to_json(),
-                  key_ext,
-              ],
+                edge.project,
+                edge.source_id,
+                edge.target_id,
+                edge.edge_type.as_str(),
+                edge.properties.to_json(),
+                key_ext,
+            ],
             |row| row.get::<_, i64>(0),
         )?;
 
@@ -116,7 +121,11 @@ impl super::Store {
     }
 
     /// 按类型查找边
-    pub fn find_edges_by_type(&self, project: &str, edge_type: EdgeType) -> Result<Vec<Edge>, super::StoreError> {
+    pub fn find_edges_by_type(
+        &self,
+        project: &str,
+        edge_type: EdgeType,
+    ) -> Result<Vec<Edge>, super::StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, project, source_id, target_id, type, properties
                FROM edges WHERE project = ?1 AND type = ?2
@@ -130,10 +139,9 @@ impl super::Store {
 
     /// 删除边
     pub fn delete_edge(&self, id: i64) -> Result<bool, super::StoreError> {
-        let affected = self.conn.execute(
-            "DELETE FROM edges WHERE id = ?1",
-            rusqlite::params![id],
-        )?;
+        let affected = self
+            .conn
+            .execute("DELETE FROM edges WHERE id = ?1", rusqlite::params![id])?;
         Ok(affected > 0)
     }
 }
@@ -152,8 +160,22 @@ mod tests {
         let store = Store::open_memory().expect("创建内存数据库");
         store.ensure_project("novel").unwrap();
 
-        let a = store.upsert_node(&Node::new("novel", NodeLabel::Character, "张三", "novel.张三")).unwrap();
-        let b = store.upsert_node(&Node::new("novel", NodeLabel::Character, "李四", "novel.李四")).unwrap();
+        let a = store
+            .upsert_node(&Node::new(
+                "novel",
+                NodeLabel::Character,
+                "张三",
+                "novel.张三",
+            ))
+            .unwrap();
+        let b = store
+            .upsert_node(&Node::new(
+                "novel",
+                NodeLabel::Character,
+                "李四",
+                "novel.李四",
+            ))
+            .unwrap();
         (store, a, b)
     }
 
@@ -164,7 +186,8 @@ mod tests {
         let edge = Edge::new("novel", a_id, b_id, EdgeType::Knows);
         let id = store.insert_edge(&edge).expect("插入边");
 
-        let found = store.find_edge_by_id(id)
+        let found = store
+            .find_edge_by_id(id)
             .expect("查询应该成功")
             .expect("应该找到");
 
@@ -178,8 +201,12 @@ mod tests {
         let (store, a_id, b_id) = setup_graph();
 
         // 插入两条边：李四 → 张三 和 张三 → 李四
-        store.insert_edge(&Edge::new("novel", a_id, b_id, EdgeType::Knows)).unwrap();
-        store.insert_edge(&Edge::new("novel", b_id, a_id, EdgeType::Knows)).unwrap();
+        store
+            .insert_edge(&Edge::new("novel", a_id, b_id, EdgeType::Knows))
+            .unwrap();
+        store
+            .insert_edge(&Edge::new("novel", b_id, a_id, EdgeType::Knows))
+            .unwrap();
 
         // 张三相关的边应返回 2 条
         let edges = store.find_edges_for_node(a_id).expect("查询边");
@@ -190,10 +217,16 @@ mod tests {
     fn test_find_edges_by_type() {
         let (store, a_id, b_id) = setup_graph();
 
-        store.insert_edge(&Edge::new("novel", a_id, b_id, EdgeType::Knows)).unwrap();
-        store.insert_edge(&Edge::new("novel", a_id, b_id, EdgeType::RelatedTo)).unwrap();
+        store
+            .insert_edge(&Edge::new("novel", a_id, b_id, EdgeType::Knows))
+            .unwrap();
+        store
+            .insert_edge(&Edge::new("novel", a_id, b_id, EdgeType::RelatedTo))
+            .unwrap();
 
-        let knows = store.find_edges_by_type("novel", EdgeType::Knows).expect("查询 KNOWS");
+        let knows = store
+            .find_edges_by_type("novel", EdgeType::Knows)
+            .expect("查询 KNOWS");
         assert_eq!(knows.len(), 1);
         assert_eq!(knows[0].edge_type, EdgeType::Knows);
     }
@@ -201,7 +234,9 @@ mod tests {
     #[test]
     fn test_delete_edge() {
         let (store, a_id, b_id) = setup_graph();
-        let id = store.insert_edge(&Edge::new("novel", a_id, b_id, EdgeType::Knows)).unwrap();
+        let id = store
+            .insert_edge(&Edge::new("novel", a_id, b_id, EdgeType::Knows))
+            .unwrap();
 
         assert!(store.delete_edge(id).expect("删除应该成功"));
         assert!(store.find_edge_by_id(id).expect("查询成功").is_none());

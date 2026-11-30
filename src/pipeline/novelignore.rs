@@ -46,9 +46,15 @@ impl NovelIgnore {
             .map(|l| {
                 let trimmed = l.trim();
                 if let Some(rest) = trimmed.strip_prefix('!') {
-                    IgnorePattern { raw: rest.to_string(), negated: true }
+                    IgnorePattern {
+                        raw: rest.to_string(),
+                        negated: true,
+                    }
                 } else {
-                    IgnorePattern { raw: trimmed.to_string(), negated: false }
+                    IgnorePattern {
+                        raw: trimmed.to_string(),
+                        negated: false,
+                    }
                 }
             })
             .collect();
@@ -163,7 +169,10 @@ mod tests {
     #[test]
     fn test_ignore_extension() {
         let ig = NovelIgnore {
-            patterns: vec![IgnorePattern { raw: "*.bak".to_string(), negated: false }],
+            patterns: vec![IgnorePattern {
+                raw: "*.bak".to_string(),
+                negated: false,
+            }],
         };
         assert!(ig.is_ignored("chapter.bak"));
         assert!(!ig.is_ignored("chapter.md"));
@@ -172,7 +181,10 @@ mod tests {
     #[test]
     fn test_ignore_directory() {
         let ig = NovelIgnore {
-            patterns: vec![IgnorePattern { raw: "草稿".to_string(), negated: false }],
+            patterns: vec![IgnorePattern {
+                raw: "草稿".to_string(),
+                negated: false,
+            }],
         };
         assert!(ig.is_ignored("草稿"));
         assert!(ig.is_ignored("草稿/第一章.md"));
@@ -182,8 +194,14 @@ mod tests {
     fn test_negation() {
         let ig = NovelIgnore {
             patterns: vec![
-                IgnorePattern { raw: "*.md".to_string(), negated: false },
-                IgnorePattern { raw: "重要.md".to_string(), negated: true },
+                IgnorePattern {
+                    raw: "*.md".to_string(),
+                    negated: false,
+                },
+                IgnorePattern {
+                    raw: "重要.md".to_string(),
+                    negated: true,
+                },
             ],
         };
         assert!(!ig.is_ignored("重要.md"));

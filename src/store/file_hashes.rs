@@ -30,9 +30,14 @@ impl FileHash {
     /// 计算文件的 SHA-256 并返回 FileHash
     ///
     /// 💡 ? 运算符在这里处理 I/O 错误（文件不存在、读不了等）
-    pub fn compute(project: &str, rel_path: &str, full_path: &Path) -> Result<Self, std::io::Error> {
+    pub fn compute(
+        project: &str,
+        rel_path: &str,
+        full_path: &Path,
+    ) -> Result<Self, std::io::Error> {
         let metadata = std::fs::metadata(full_path)?;
-        let mtime_ns = metadata.modified()?
+        let mtime_ns = metadata
+            .modified()?
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as i64)
             .unwrap_or(0);
@@ -59,7 +64,11 @@ impl FileHash {
 
 impl super::Store {
     /// 获取文件哈希记录（如果没有导入过返回 None）
-    pub fn get_file_hash(&self, project: &str, rel_path: &str) -> Result<Option<FileHash>, super::StoreError> {
+    pub fn get_file_hash(
+        &self,
+        project: &str,
+        rel_path: &str,
+    ) -> Result<Option<FileHash>, super::StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT project, rel_path, sha256, mtime_ns, size FROM file_hashes WHERE project = ?1 AND rel_path = ?2",
         )?;
@@ -90,7 +99,13 @@ impl super::Store {
                  sha256 = excluded.sha256,
                  mtime_ns = excluded.mtime_ns,
                  size = excluded.size",
-            rusqlite::params![hash.project, hash.rel_path, hash.sha256, hash.mtime_ns, hash.size],
+            rusqlite::params![
+                hash.project,
+                hash.rel_path,
+                hash.sha256,
+                hash.mtime_ns,
+                hash.size
+            ],
         )?;
         Ok(())
     }
