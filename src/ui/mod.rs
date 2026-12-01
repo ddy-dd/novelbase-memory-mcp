@@ -718,7 +718,7 @@ async fn graph_query_handler(
     let mut summary = String::new();
 
     match params.mode.as_str() {
-        // ════════════ Mode 0: Milvus 语义检索 ════════════
+        // ════════════ Mode 0: 向量语义检索（SQLite / Milvus） ════════════
         "semantic" => {
             let query = params.name.as_deref().unwrap_or("").trim().to_string();
             if query.is_empty() {
@@ -756,15 +756,18 @@ async fn graph_query_handler(
                                 });
                             }
                         }
-                        summary = format!("语义搜索「{}」: {} 个结果（Milvus）", query, hits.len());
+                        summary = format!(
+                            "语义搜索「{}」: {} 个结果（{}）",
+                            query,
+                            hits.len(),
+                            semantic.backend_label()
+                        );
                     }
                     Ok(Ok(_)) => {
                         summary = format!("没有找到与「{}」语义相近的节点", query);
                     }
                     Ok(Err(e)) => {
-                        summary = format!(
-                            "语义检索失败: {e:#}\n请确认 Milvus 已启动：docker compose -f docker-compose.milvus.yml up -d\n首次使用需要设置 QWEN_API_KEY（可用 milvus-status 检查配置）"
-                        );
+                        summary = format!("语义检索失败: {e:#}\n{}", semantic.troubleshooting());
                     }
                     Err(e) => {
                         summary = format!("语义检索任务失败: {e}");
@@ -1697,7 +1700,7 @@ function setQMode(mode) {
     connections: '输入节点名，查看它关联的所有节点和边',
     shared: '输入章节名，查看该章所有登场角色',
     appears_in: '输入角色名，查看它出现在哪些章节',
-    semantic: '输入自然语言描述，用 Milvus 向量检索语义相近的节点',
+    semantic: '输入自然语言描述，用向量检索语义相近的节点（SQLite / Milvus）',
   };
   document.getElementById('query-mode-hint').textContent = hints[mode] || '';
   const ph = { find: '输入搜索关键词...', connections: '输入角色/地点名...', shared: '输入章节名...', appears_in: '输入角色名...', semantic: '例如：性格孤高、结局悲惨的女性角色...' };

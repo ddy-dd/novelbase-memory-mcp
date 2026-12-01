@@ -88,8 +88,9 @@ impl Store {
              SELECT id, name, qualified_name, label, file_path, project FROM nodes;"
         );
 
-        // 向量已迁移到 Milvus（见 src/vector/），SQLite 只保留图结构和原文溯源。
-        // 旧数据库里的 node_vectors / token_vectors 表不再使用，保留它们不会影响运行。
+        // 语义向量由 src/vector/ 管理：默认写入同库的 vector_nodes 表，
+        // 也可以切换到 Milvus。旧数据库里的 node_vectors / token_vectors 表不再使用，
+        // 保留它们不会影响运行。
 
         // 迁移：如果 edges 表缺少 key_ext 列（旧 schema），加列 + 重建唯一约束
         let has_key_ext = self

@@ -81,8 +81,9 @@ pub enum Commands {
         #[command(subcommand)]
         action: Option<ConfigAction>,
     },
-    /// 查看 Milvus 连接、集合和向量数量
-    MilvusStatus,
+    /// 查看向量后端、索引和 embedding 配置状态
+    #[command(alias = "milvus-status")]
+    VectorStatus,
 }
 
 // ============================================================
@@ -131,7 +132,7 @@ pub enum CliCommand {
         /// 项目
         #[arg(long)]
         project: Option<String>,
-        /// 使用 Milvus 语义检索（而不是 FTS5 关键词检索）
+        /// 使用向量语义检索（后端由 VECTOR_BACKEND 决定：sqlite/milvus）
         #[arg(long)]
         semantic: bool,
         /// 来源过滤（original / continuation），仅语义检索使用
@@ -151,11 +152,11 @@ pub enum CliCommand {
         /// 来源标记（如 "original" 原著、"continuation" 续写）
         #[arg(long)]
         source: Option<String>,
-        /// 跳过 embedding / Milvus 向量写入（只导入图结构）
+        /// 跳过 embedding / 向量写入（只导入图结构）
         #[arg(long)]
         no_embed: bool,
     },
-    /// 从 SQLite 全量重建 Milvus 向量（Milvus 数据丢失或换模型后使用）
+    /// 从 SQLite 全量重建向量索引（换模型、换后端或索引丢失后使用）
     Vectorize {
         /// 项目名；不指定则处理所有项目
         #[arg(long)]

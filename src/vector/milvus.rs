@@ -1,7 +1,8 @@
-//! Milvus RESTful API v2 客户端
+//! Milvus 向量后端（可选）
 //!
 //! 只通过 HTTP 访问 Milvus（默认 `http://localhost:19530`），不引入 gRPC/异步运行时依赖。
 //! Milvus 本身用 Docker Compose 启动，见项目根目录 `docker-compose.milvus.yml`。
+//! 如果不设置 `VECTOR_BACKEND=milvus`，默认使用零依赖的 SQLite 本地向量库。
 //!
 //! 集合结构（collection）：
 //!
@@ -12,17 +13,16 @@
 //! | `label` | VarChar | 节点类型（Character/Location/...） |
 //! | `name` | VarChar | 节点名，便于直接展示 |
 //! | `source` | VarChar | 原著/续写标记 |
-//! | `vector` | FloatVector(1024) | qwen3.7-text-embedding-flash 向量 |
+//! | `vector` | FloatVector(dim) | 由所选 embedding 模型生成 |
 //!
 //! 索引：HNSW + COSINE。查询时用 `project == "..."` 过滤，保证多项目隔离。
 
 use anyhow::{anyhow, bail, Context, Result};
-use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use super::embed::embedding_dim_from_env;
+use super::backend::{VectorHit, VectorIndex, VectorRecord, VectorStatus};
 
 /// 默认集合名带维度，模型维度变化时不会误用旧集合。
 pub const DEFAULT_COLLECTION_PREFIX: &str = "novelbase_nodes";
@@ -37,9 +37,20 @@ const QUERY_PAGE: i64 = 4_096;
 const QUERY_MAX_OFFSET: i64 = 12_288;
 const LOAD_WAIT: Duration = Duration::from_secs(120);
 
-/// Milvus 连接配置。全部可以通过环境变量覆盖。
+/// Milvus 连接配置（维度可能尚未确定）。
 #[derive(Clone)]
 pub struct MilvusConfig {
+    pub uri: String,
+    pub token: String,
+    /// 显式指定的集合名；`None` 时按维度生成 `novelbase_nodes_<dim>`。
+    pub collection: Option<String>,
+    /// 显式指定的维度；`None` 时跟随 embedding 实际维度。
+    pub dim: Option<usize>,
+}
+
+/// 维度已经确定的 Milvus 配置。
+#[derive(Clone)]
+pub struct ResolvedMilvusConfig {
     pub uri: String,
     pub token: String,
     pub collection: String,
@@ -64,6 +75,24 @@ impl std::fmt::Debug for MilvusConfig {
     }
 }
 
+impl std::fmt::Debug for ResolvedMilvusConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedMilvusConfig")
+            .field("uri", &self.uri)
+            .field(
+                "token",
+                &if self.token.trim().is_empty() {
+                    "<empty>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("collection", &self.collection)
+            .field("dim", &self.dim)
+            .finish()
+    }
+}
+
 impl Default for MilvusConfig {
     fn default() -> Self {
         Self::from_env()
@@ -72,17 +101,13 @@ impl Default for MilvusConfig {
 
 impl MilvusConfig {
     pub fn from_env() -> Self {
-        let dim = std::env::var("MILVUS_DIM")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|value| *value > 0)
-            .unwrap_or_else(embedding_dim_from_env);
-
         let uri =
             non_empty_env("MILVUS_URI").unwrap_or_else(|| "http://localhost:19530".to_string());
         let token = non_empty_env("MILVUS_TOKEN").unwrap_or_else(|| "root:Milvus".to_string());
-        let collection = non_empty_env("MILVUS_COLLECTION")
-            .unwrap_or_else(|| format!("{DEFAULT_COLLECTION_PREFIX}_{dim}"));
+        let collection = non_empty_env("MILVUS_COLLECTION");
+        let dim = non_empty_env("MILVUS_DIM")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|value| *value > 0);
 
         Self {
             uri,
@@ -91,43 +116,40 @@ impl MilvusConfig {
             dim,
         }
     }
+
+    /// 用 embedding 的实际维度补全配置。
+    ///
+    /// `MILVUS_DIM` 是可选的“期望值”：填了就必须和 embedding 维度一致，
+    /// 以免把 768 维向量写进 1024 维集合。
+    pub fn resolve(&self, embedding_dim: usize) -> Result<ResolvedMilvusConfig> {
+        if embedding_dim == 0 {
+            bail!("embedding 维度不能为 0");
+        }
+        if let Some(configured) = self.dim {
+            if configured != embedding_dim {
+                bail!(
+                    "MILVUS_DIM={configured} 与 embedding 实际维度 {embedding_dim} 不一致。\n\
+                     请删除 MILVUS_DIM、改成 {embedding_dim}，或换回 {configured} 维的 embedding 模型"
+                );
+            }
+        }
+        let collection = self
+            .collection
+            .clone()
+            .unwrap_or_else(|| format!("{DEFAULT_COLLECTION_PREFIX}_{embedding_dim}"));
+        Ok(ResolvedMilvusConfig {
+            uri: self.uri.clone(),
+            token: self.token.clone(),
+            collection,
+            dim: embedding_dim,
+        })
+    }
 }
 
 fn non_empty_env(key: &str) -> Option<String> {
     std::env::var(key)
         .ok()
         .filter(|value| !value.trim().is_empty())
-}
-
-/// 待写入 Milvus 的一条记录。
-#[derive(Debug, Clone)]
-pub struct VectorRecord {
-    pub node_id: i64,
-    pub project: String,
-    pub label: String,
-    pub name: String,
-    pub source: String,
-    pub vector: Vec<f32>,
-}
-
-/// 检索命中的一条结果。
-#[derive(Debug, Clone, Serialize)]
-pub struct VectorHit {
-    pub node_id: i64,
-    pub score: f64,
-    pub label: String,
-    pub name: String,
-    pub source: String,
-}
-
-/// `milvus-status` 命令的输出。
-#[derive(Debug, Clone, Serialize)]
-pub struct MilvusStatus {
-    pub uri: String,
-    pub collection: String,
-    pub exists: bool,
-    pub loaded: bool,
-    pub vector_count: Option<i64>,
 }
 
 /// 同步的 Milvus 客户端。内部使用 `ureq`，可以在 MCP/CLI 的同步代码里直接调用。
@@ -140,8 +162,8 @@ pub struct MilvusVectorStore {
 }
 
 impl MilvusVectorStore {
-    /// 只建立客户端，不创建/加载集合。`milvus-status` 使用，避免状态检查产生副作用。
-    pub fn connect_readonly(config: MilvusConfig) -> Result<Self> {
+    /// 只建立客户端，不创建/加载集合。`vector-status` 使用，避免状态检查产生副作用。
+    pub fn connect_readonly(config: ResolvedMilvusConfig) -> Result<Self> {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(CONNECT_TIMEOUT)
             .timeout(HTTP_TIMEOUT)
@@ -165,7 +187,7 @@ impl MilvusVectorStore {
     }
 
     /// 连接 Milvus，集合不存在时自动创建并加载。
-    pub fn connect(config: MilvusConfig) -> Result<Self> {
+    pub fn connect(config: ResolvedMilvusConfig) -> Result<Self> {
         let store = Self::connect_readonly(config)?;
         if !store.collection_exists()? {
             store.create_collection()?;
@@ -184,30 +206,6 @@ impl MilvusVectorStore {
 
     pub fn dim(&self) -> usize {
         self.dim
-    }
-
-    /// 检查 Milvus 服务是否可用（通过一次 has collection 请求）。
-    pub fn health(&self) -> Result<()> {
-        self.collection_exists()?;
-        Ok(())
-    }
-
-    /// 查看集合状态。
-    pub fn status(&self) -> MilvusStatus {
-        let exists = self.collection_exists().unwrap_or(false);
-        let loaded = if exists {
-            self.is_loaded().unwrap_or(false)
-        } else {
-            false
-        };
-        let vector_count = if exists { self.count(None).ok() } else { None };
-        MilvusStatus {
-            uri: self.uri.clone(),
-            collection: self.collection.clone(),
-            exists,
-            loaded,
-            vector_count,
-        }
     }
 
     /// 批量写入或更新记录（按 node_id upsert）。
@@ -448,6 +446,7 @@ impl MilvusVectorStore {
     }
 
     /// 删除整个集合（测试/重建时使用）。
+    #[cfg(test)]
     pub fn drop_collection(&self) -> Result<()> {
         self.post(
             "/v2/vectordb/collections/drop",
@@ -538,6 +537,67 @@ impl MilvusVectorStore {
         }
 
         Ok(value.get("data").cloned().unwrap_or(Value::Null))
+    }
+}
+
+impl VectorIndex for MilvusVectorStore {
+    fn describe(&self) -> String {
+        format!(
+            "Milvus（{} / 集合 {}，{} 维）",
+            self.uri(),
+            self.collection(),
+            self.dim()
+        )
+    }
+
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn upsert(&self, records: &[VectorRecord]) -> Result<usize> {
+        MilvusVectorStore::upsert(self, records)
+    }
+
+    fn search(
+        &self,
+        project: &str,
+        query_vector: &[f32],
+        label: Option<&str>,
+        source: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<VectorHit>> {
+        MilvusVectorStore::search(self, project, query_vector, label, source, limit)
+    }
+
+    fn delete_project(&self, project: &str) -> Result<usize> {
+        MilvusVectorStore::delete_project(self, project)
+    }
+
+    fn delete_missing(&self, project: &str, active_ids: &[i64]) -> Result<usize> {
+        MilvusVectorStore::delete_missing(self, project, active_ids)
+    }
+
+    fn count(&self, project: Option<&str>) -> Result<i64> {
+        MilvusVectorStore::count(self, project)
+    }
+
+    fn status(&self) -> VectorStatus {
+        let exists = self.collection_exists().unwrap_or(false);
+        let ready = if exists {
+            self.is_loaded().unwrap_or(false)
+        } else {
+            false
+        };
+        let vector_count = if exists { self.count(None).ok() } else { None };
+        VectorStatus {
+            backend: "Milvus".into(),
+            location: self.uri.clone(),
+            target: self.collection.clone(),
+            dim: Some(self.dim),
+            exists,
+            ready,
+            vector_count,
+        }
     }
 }
 
@@ -707,14 +767,24 @@ mod tests {
     }
 
     #[test]
-    fn config_defaults_are_stable() {
+    fn config_follows_embedding_dimension() {
         let config = MilvusConfig {
             uri: "http://localhost:19530".into(),
             token: "root:Milvus".into(),
-            collection: "test".into(),
-            dim: 512,
+            collection: None,
+            dim: None,
         };
-        assert_eq!(config.dim, 512);
+        let resolved = config.resolve(768).unwrap();
+        assert_eq!(resolved.dim, 768);
+        assert_eq!(resolved.collection, "novelbase_nodes_768");
+
+        let config = MilvusConfig {
+            collection: Some("custom".into()),
+            dim: Some(1024),
+            ..config
+        };
+        assert!(config.resolve(768).is_err());
+        assert_eq!(config.resolve(1024).unwrap().collection, "custom");
     }
 
     #[test]
@@ -728,13 +798,15 @@ mod tests {
                 .unwrap()
                 .as_secs()
         );
-        let store = MilvusVectorStore::connect(MilvusConfig {
+        let config = MilvusConfig {
             uri: std::env::var("MILVUS_URI").unwrap_or_else(|_| "http://localhost:19530".into()),
             token: std::env::var("MILVUS_TOKEN").unwrap_or_else(|_| "root:Milvus".into()),
-            collection: collection.clone(),
-            dim: 512,
-        })
-        .expect("连接 Milvus 失败");
+            collection: Some(collection.clone()),
+            dim: Some(512),
+        }
+        .resolve(512)
+        .expect("解析 Milvus 配置失败");
+        let store = MilvusVectorStore::connect(config).expect("连接 Milvus 失败");
 
         let records: Vec<VectorRecord> = [1_i64, 2, 3]
             .into_iter()

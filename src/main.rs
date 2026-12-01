@@ -121,7 +121,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Cli(cmd) => run_cli_command(cmd),
         Commands::Init { name, path } => init_project(&name, path.as_deref()),
         Commands::Config { action } => handle_config(action),
-        Commands::MilvusStatus => milvus_status(),
+        Commands::VectorStatus => vector_status(),
     }
 }
 
@@ -137,7 +137,7 @@ fn main() -> anyhow::Result<()> {
 fn run_server() -> anyhow::Result<()> {
     info!("MCP 服务器模式");
     let store = store_ok(Store::open(DB_PATH))?;
-    let semantic = std::sync::Arc::new(vector::SemanticSearch::from_env());
+    let semantic = std::sync::Arc::new(vector::SemanticSearch::from_env(DB_PATH)?);
     let server = mcp::Server::new(store, semantic);
     server.run()?;
     Ok(())
@@ -147,7 +147,7 @@ fn run_server() -> anyhow::Result<()> {
 fn run_ui(port: u16, _project: Option<&str>) -> anyhow::Result<()> {
     info!("Web UI 模式 (端口 {})", port);
     let rt = tokio::runtime::Runtime::new()?;
-    let semantic = std::sync::Arc::new(vector::SemanticSearch::from_env());
+    let semantic = std::sync::Arc::new(vector::SemanticSearch::from_env(DB_PATH)?);
     let server = ui::UIServer::new(DB_PATH, semantic);
     rt.block_on(server.run(port))?;
     Ok(())
@@ -171,7 +171,7 @@ fn run_ui_with_watch(port: u16, project: Option<&str>) -> anyhow::Result<()> {
     let cancel_watcher = cancel.clone();
     let project_watch = project_name.clone();
     let db_watch = db_path.clone();
-    let semantic = std::sync::Arc::new(vector::SemanticSearch::from_env());
+    let semantic = std::sync::Arc::new(vector::SemanticSearch::from_env(&db_path)?);
     let semantic_watch = semantic.clone();
 
     std::thread::spawn(move || {
@@ -239,15 +239,24 @@ fn run_ui_with_watch(port: u16, project: Option<&str>) -> anyhow::Result<()> {
                         Ok(stats) => {
                             if stats.indexed > 0 || stats.deleted > 0 {
                                 println!(
-                                    "  🧠 Milvus: {} 条向量更新，{} 条孤儿向量清理",
-                                    stats.indexed, stats.deleted
+                                    "  🧠 {}: {} 条向量更新，{} 条孤儿向量清理",
+                                    semantic_watch.backend_label(),
+                                    stats.indexed,
+                                    stats.deleted
                                 );
                             }
                         }
-                        Err(e) => eprintln!("  ⚠️ Milvus 向量同步失败（图数据已更新）: {e:#}"),
+                        Err(e) => eprintln!(
+                            "  ⚠️ {} 向量同步失败（图数据已更新）: {e:#}\n     {}",
+                            semantic_watch.backend_label(),
+                            semantic_watch.troubleshooting()
+                        ),
                     }
                 }
-                Err(e) => eprintln!("  ⚠️ Milvus 不可用（图数据已更新）: {e:#}"),
+                Err(e) => eprintln!(
+                    "  ⚠️ {} 向量后端不可用（图数据已更新）: {e:#}",
+                    semantic_watch.backend_label()
+                ),
             }
 
             // 写入索引记录（不阻塞主流程）
@@ -431,7 +440,7 @@ fn search_graph(
             ),
             None => None,
         };
-        let search = vector::SemanticSearch::from_env();
+        let search = vector::SemanticSearch::from_env(DB_PATH)?;
         let hits = search
             .search(
                 project,
@@ -440,14 +449,18 @@ fn search_graph(
                 source,
                 limit.clamp(1, 100),
             )
-            .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            .map_err(|e| anyhow::anyhow!("{e:#}\n{}", search.troubleshooting()))?;
 
         if hits.is_empty() {
             println!("没有找到语义相近的节点");
             return Ok(());
         }
 
-        println!("🔎 语义检索（Milvus）「{query}」: {} 个结果", hits.len());
+        println!(
+            "🔎 语义检索（{}）「{query}」: {} 个结果",
+            search.backend_label(),
+            hits.len()
+        );
         for hit in &hits {
             let detail = store_ok(store.find_node_by_id(hit.node_id))?
                 .and_then(|node| {
@@ -557,6 +570,13 @@ fn import_file(
     let store = store_ok(Store::open(DB_PATH))?;
     store_ok(store.ensure_project(&project_name))?;
 
+    // 先校验 VECTOR_BACKEND，避免导入完成后才发现后端名写错。
+    let backend = if no_embed {
+        None
+    } else {
+        Some(vector::BackendConfig::from_env(DB_PATH)?)
+    };
+
     // 创建 Pipeline 并运行
     let mut graph = pipeline::graph_buf::GraphBuffer::new(&project_name);
     let cancelled = std::sync::atomic::AtomicBool::new(false);
@@ -588,29 +608,36 @@ fn import_file(
 
     // 图数据落库后再写向量：此时 GraphBuffer 里的节点 ID 已经换成 SQLite 真实 ID。
     let default_source = source.unwrap_or("original");
-    if no_embed {
-        println!("  ⏭️ 已跳过 embedding / Milvus 向量写入（--no-embed）");
-    } else {
-        match vector::sync_graph(&graph, &store, &project_name, default_source, false) {
+    match backend {
+        None => println!("  ⏭️ 已跳过 embedding / 向量写入（--no-embed）"),
+        Some(backend) => match vector::sync_graph(
+            &graph,
+            &store,
+            &project_name,
+            default_source,
+            false,
+            &backend,
+        ) {
             Ok(stats) => {
                 println!(
-                    "  🧠 Milvus: {} 条节点向量写入，{} 条孤儿向量清理（集合 {}）",
+                    "  🧠 {}: {} 条节点向量写入，{} 条孤儿向量清理",
+                    backend.label(),
                     stats.indexed,
                     stats.deleted,
-                    vector::MilvusConfig::from_env().collection,
                 );
             }
             Err(e) => {
-                eprintln!("  ⚠️ Milvus 向量写入失败（图数据已成功导入）: {e:#}");
                 eprintln!(
-                    "     请确认 Milvus 已启动，并设置 QWEN_API_KEY（可用 `novelbase-memory-mcp milvus-status` 检查配置）"
+                    "  ⚠️ {} 向量写入失败（图数据已成功导入）: {e:#}",
+                    backend.label()
                 );
+                eprintln!("     {}", backend.troubleshooting());
                 eprintln!(
-                    "     修复后可用 `novelbase-memory-mcp cli vectorize --project {}` 重试",
+                    "     可用 `novelbase-memory-mcp vector-status` 检查配置；修复后运行 `cli vectorize --project {}` 重试",
                     project_name
                 );
             }
-        }
+        },
     }
 
     let duration_ms = start.elapsed().as_millis() as i64;
@@ -697,7 +724,7 @@ fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 从 SQLite 全量重建 Milvus 向量。
+/// 从 SQLite 全量重建向量索引（SQLite 本地库或 Milvus）。
 fn vectorize(project: Option<&str>, rebuild: bool) -> anyhow::Result<()> {
     let store = store_ok(Store::open(DB_PATH))?;
     let all_projects = store_ok(store.list_projects())?;
@@ -717,10 +744,11 @@ fn vectorize(project: Option<&str>, rebuild: bool) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let config = vector::MilvusConfig::from_env();
-    println!("🧠 Milvus: {} / 集合 {}", config.uri, config.collection);
+    let backend = vector::BackendConfig::from_env(DB_PATH)?;
+    println!("🧠 向量后端: {}", backend.description());
     let services =
-        vector::SemanticServices::connect(config).map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        vector::SemanticServices::connect(backend, true).map_err(|e| anyhow::anyhow!("{e:#}"))?;
+    println!("🔎 实际索引: {}", services.describe());
 
     let mut failed = false;
     for project in &projects {
@@ -743,51 +771,109 @@ fn vectorize(project: Option<&str>, rebuild: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 查看 Milvus 连接和集合状态。
-fn milvus_status() -> anyhow::Result<()> {
-    let config = vector::MilvusConfig::from_env();
+/// 查看当前向量后端、索引和 embedding 配置状态。
+fn vector_status() -> anyhow::Result<()> {
+    let backend = vector::BackendConfig::from_env(DB_PATH)?;
     let embedding = vector::EmbeddingConfig::from_env();
-    println!("🔌 Milvus URI: {}", config.uri);
-    println!("📦 Collection: {}", config.collection);
-    println!("📐 Dimension: {}", config.dim);
-    println!("🧠 Embedding: {} ({}d)", embedding.model, embedding.dim);
-    println!("🔗 Embedding URL: {}", embedding.url);
+    let search = vector::SemanticSearch::new(backend.clone());
+    let status_result = search.status();
+    let known_dim = embedding
+        .dim
+        .or_else(|| status_result.as_ref().ok().and_then(|status| status.dim));
+
+    println!("🧠 向量后端: {}", backend.label());
+    println!("📦 存储: {}", search.description());
     println!(
-        "🔑 QWEN_API_KEY: {}",
-        if embedding.is_configured() {
-            "已配置"
+        "🔌 Embedding: {} / {} / {}",
+        embedding.api.as_str(),
+        if embedding.model.trim().is_empty() {
+            "(未配置模型)"
         } else {
-            "未配置（请在 .env 中填写 QWEN_API_KEY / QWEN_EMBEDDING_URL）"
+            embedding.model.as_str()
+        },
+        match known_dim {
+            Some(dim) => format!("{dim}d"),
+            None => "auto（首次调用时探测）".to_string(),
         }
     );
-
-    let milvus = vector::MilvusVectorStore::connect_readonly(config)
-        .map_err(|e| anyhow::anyhow!("{e:#}"))?;
-    let status = milvus.status();
     println!(
-        "✅ 连接正常 | 集合存在: {} | 已加载: {} | 向量总数: {}",
-        status.exists,
-        status.loaded,
-        status
-            .vector_count
-            .map(|count| count.to_string())
-            .unwrap_or_else(|| "-".to_string())
+        "🔗 Embedding URL: {}",
+        if embedding.url.trim().is_empty() {
+            "(未配置)"
+        } else {
+            embedding.url.as_str()
+        }
     );
+    println!(
+        "🔑 API Key: {}",
+        if embedding.has_api_key() {
+            "已配置".to_string()
+        } else if embedding.is_local() {
+            "未配置（本地服务通常可以留空）".to_string()
+        } else {
+            "未配置（云端服务通常需要）".to_string()
+        }
+    );
+    if !embedding.is_configured() {
+        println!("   ⚠️ Embedding 尚未配置完整，请填写 EMBEDDING_URL 和 EMBEDDING_MODEL（参见 .env.example）");
+    }
 
-    if !status.exists {
-        println!("  ℹ️ 集合尚未创建：执行一次导入或 `cli vectorize` 后会自动创建");
-    } else if let Ok(store) = Store::open(DB_PATH) {
-        if let Ok(projects) = store.list_projects() {
-            for project in projects {
-                match milvus.count(Some(&project)) {
-                    Ok(count) => println!("  - {}: {} 条向量", project, count),
-                    Err(e) => println!("  - {}: 查询失败 ({e:#})", project),
+    let mut status_error = None;
+    match status_result {
+        Ok(status) => {
+            println!(
+                "✅ 索引状态 | 已创建: {} | 可检索: {} | 向量总数: {}",
+                status.exists,
+                status.ready,
+                status
+                    .vector_count
+                    .map(|count| count.to_string())
+                    .unwrap_or_else(|| "-".to_string())
+            );
+            println!(
+                "   📍 位置: {} | 目标: {} | 维度: {}",
+                status.location,
+                status.target,
+                status
+                    .dim
+                    .map(|dim| format!("{dim}d"))
+                    .unwrap_or_else(|| "auto".to_string())
+            );
+
+            if status.exists {
+                if let Ok(store) = Store::open(DB_PATH) {
+                    if let Ok(projects) = store.list_projects() {
+                        for project in projects {
+                            match search.count(Some(&project), status.dim) {
+                                Ok(count) => println!("   - {}: {} 条向量", project, count),
+                                Err(e) => println!("   - {}: 查询失败 ({e:#})", project),
+                            }
+                        }
+                    }
                 }
+            } else {
+                println!("   ℹ️ 索引尚未创建：执行一次导入或 `cli vectorize` 后会自动创建");
             }
+        }
+        Err(e) => {
+            println!("❌ 后端不可用: {e:#}");
+            println!("   {}", backend.troubleshooting());
+            status_error = Some(e);
         }
     }
 
-    println!("💡 Web UI: http://localhost:9091/webui/");
+    match backend {
+        vector::BackendConfig::Sqlite { .. } => {
+            println!("💡 本地向量库无需额外服务；设置 VECTOR_BACKEND=milvus 可切换 Milvus");
+        }
+        vector::BackendConfig::Milvus(_) => {
+            println!("💡 Milvus Web UI: http://localhost:9091/webui/");
+        }
+    }
+
+    if let Some(error) = status_error {
+        return Err(anyhow::anyhow!("{error:#}"));
+    }
     Ok(())
 }
 
@@ -892,8 +978,12 @@ mod tests {
     }
 
     #[test]
-    fn test_cli_parse_milvus_status() {
+    fn test_cli_parse_vector_status() {
+        let cli = Cli::try_parse_from(["novelbase", "vector-status"]).unwrap();
+        assert!(matches!(cli.command, Commands::VectorStatus));
+
+        // 向后兼容旧的 milvus-status 命令名。
         let cli = Cli::try_parse_from(["novelbase", "milvus-status"]).unwrap();
-        assert!(matches!(cli.command, Commands::MilvusStatus));
+        assert!(matches!(cli.command, Commands::VectorStatus));
     }
 }

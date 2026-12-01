@@ -117,7 +117,7 @@ pub fn all_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "semantic_search",
-            description: "用 Milvus 向量检索按语义搜索节点——输入自然语言（如「性格孤高、结局悲惨的女性角色」），返回最相似的节点和相似度",
+            description: "用向量检索按语义搜索节点——输入自然语言（如「性格孤高、结局悲惨的女性角色」），返回最相似的节点和相似度。向量后端由 VECTOR_BACKEND 决定（默认 SQLite 本地库，可选 Milvus）",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -742,7 +742,7 @@ fn handle_search_nodes(store: &Store, args: serde_json::Value) -> ToolResult {
     }
 }
 
-/// 语义检索（Milvus 向量库）
+/// 语义检索（SQLite 本地向量库或 Milvus）
 fn handle_semantic_search(
     store: &Store,
     semantic: &Arc<SemanticSearch>,
@@ -781,9 +781,10 @@ fn handle_semantic_search(
         Err(e) => {
             return ToolResult::error(format!(
                 "语义检索失败: {e:#}\n\
-                 请确认 Milvus 已启动：docker compose -f docker-compose.milvus.yml up -d\n\
-                 首次运行还需要配置 QWEN_API_KEY（可用 `novelbase-memory-mcp milvus-status` 检查）\n\
+                 {}\n\
+                 可用 `novelbase-memory-mcp vector-status` 检查配置；\n\
                  如果刚导入过数据，可运行：novelbase-memory-mcp cli vectorize --project {}",
+                semantic.troubleshooting(),
                 params.project
             ))
         }
@@ -800,8 +801,9 @@ fn handle_semantic_search(
     };
 
     let mut lines = format!(
-        "🔎 语义搜索「{}」（Milvus）: {} 个结果\n\n",
+        "🔎 语义搜索「{}」（{}）: {} 个结果\n\n",
         params.query,
+        semantic.backend_label(),
         hits.len()
     );
     for hit in &hits {
